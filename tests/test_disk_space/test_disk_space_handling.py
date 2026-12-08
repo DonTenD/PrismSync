@@ -10,7 +10,7 @@ These tests verify that:
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import pytest
 
@@ -121,15 +121,23 @@ class TestDiskFullDuringDownload:
     def test_download_fails_when_write_fails(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Test that download fails gracefully when write fails."""
-        from prism_sync.downloader import AssetDownloader
-        from prism_sync.http_client import DownloadError
+        """A write error surfaces as ``DownloadError`` and leaves no artifact.
 
-        # Create a large asset
+        ``chmod`` cannot model this portably (root and some filesystems ignore
+        it, and Windows read-only files are still writable through a handle), so
+        the failure is injected at ``Path.open`` — the same call the downloader
+        uses for its staging file.
+        """
+        import errno
+
+        from prism_sync.downloader import AssetDownloader
+        from tests.test_downloader import FakeHttpClient, ok_response
+
+        payload = b"x" * 1000
         entry = CatalogEntry(
             label="large",
             type_name="raw",
-            size=1000,
+            size=len(payload),
             checksum=0x1234,
             seed=0,
             label_crc=0,
@@ -139,40 +147,33 @@ class TestDiskFullDuringDownload:
         asset = CatalogAsset(
             entry=entry,
             catalog_label="root",
-            output_path=str(tmp_path / "large.raw"),
-            relative_path="root/large.raw",
+            output_path=str(tmp_path / "out" / "large.raw"),
+            relative_path="out/large.raw",
             real_name="large.raw",
         )
 
-        # Mock file write to fail by making the directory read-only
-        # This is a simpler approach that doesn't require complex mocking
-        import stat
+        real_open = Path.open
 
-        # Create the file first
-        (tmp_path / "large.raw").touch()
-        # Make it read-only
-        (tmp_path / "large.raw").chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+        def failing_open(
+            self: Path, mode: str = "r", *args: Any, **kwargs: Any
+        ) -> IO[Any]:
+            if mode.startswith("w") and self.suffix == ".raw":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_open(self, mode, *args, **kwargs)
 
-        # Create a client that returns data
-        from tests.test_downloader import FakeHttpClient, ok_response
+        monkeypatch.setattr(Path, "open", failing_open)
 
-        large_payload = b"x" * 1000
-        client = FakeHttpClient([ok_response(large_payload)], retries=0)
-
+        client = FakeHttpClient([ok_response(payload)], retries=0)
         downloader = AssetDownloader(client)  # type: ignore[arg-type]
 
-        # Download should fail with PermissionError or similar
-        # Note: This may not raise on all platforms, so we make it optional
-        import contextlib
-
-        with contextlib.suppress(OSError, PermissionError, DownloadError):
+        # A write failure is raised as OSError (its own type), not wrapped:
+        # callers need errno to tell ENOSPC from EACCES.
+        with pytest.raises(OSError, match="No space left"):
             downloader.download(asset)
-            # If it doesn't fail, that's okay for this test
-            # The important thing is that the plan.py space check works
 
-        # Clean up
-        (tmp_path / "large.raw").chmod(stat.S_IWUSR | stat.S_IRUSR)
-        (tmp_path / "large.raw").unlink(missing_ok=True)
+        assert not Path(asset.output_path).exists()
+        leftovers = [p.name for p in Path(asset.output_path).parent.iterdir()]
+        assert leftovers == [], f"staging files survived: {leftovers}"
 
     def test_state_not_written_on_failure(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
