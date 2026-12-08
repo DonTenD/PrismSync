@@ -9,8 +9,30 @@
 并把门禁真正跑起来。详细问题分级与修复状态见
 [`REVIEW_REPORT.md`](REVIEW_REPORT.md)。
 
+### 工程化
+
+- **CI 矩阵此前是假的**：`.python-version` 写死 `3.11`，`uv sync` 优先读它，
+  导致 3.12–3.14 的 12 个 job 实际全跑 3.11。现改为
+  `uv sync --python ${{ matrix.python }}`，并加一步断言运行中的解释器与矩阵一致。
+- **lock 一致性检查此前不存在**：`uv sync --frozen` 在 lock 陈旧时返回 0
+  （实测），形同虚设。两个 job 均新增 `uv lock --check`。
+- `tests/test_ci_config.py` 用 15 个用例锁定上述两条及周边不变量
+  （声明的 classifier 必须出现在矩阵中、`requires-python` 下界等于矩阵最小值、
+  每条门禁命令都必须被调用）。**该测试校验的是 workflow 文本而非 CI 语义**，
+  重构 workflow 时需同步更新断言。
+
 ### 修复
 
+- **`run_sync` 按错误类型给出可操作的消息**。资源类型不支持、catalog 树损坏、
+  输出目录不可写三种情况此前都只输出 `synchronization failed`。
+  **退出码不变（仍为 `5`）**，仅消息区分，调用方行为无需调整。
+- **下载器不再跟随符号链接写入**。`.part.raw` / `.part.tmp` 是固定文件名，
+  `open()` 会跟随链接，因此预置一个链接即可覆写输出目录外的任意可写文件
+  （已端到端复现）。新增 `_refuse_symlink()` 并在续传前拒绝链接；读侧
+  （catalog 缓存）原本已有同类防护，写侧此前没有。
+- **`decode_catalog` 漏捕 `RuntimeError`**。错误 seed/label_crc 或截断对象时
+  `lz4.frame` 抛 `RuntimeError`，原代码只接 `ValueError`，异常绕过
+  `CatalogFormatError` 契约直接外泄。
 - **测试不再依赖本机真实数据**。此前交互菜单相关用例会读取仓库根目录的
   `version_profiles.json` 与 `assets/`，在有真实同步数据的机器上失败，并且
   会真实建立 gRPC 连接（日志可见服务端错误）。新增 `tests/conftest.py`
@@ -39,6 +61,8 @@
 ### 安全
 
 - 外部提取器的 stdout/stderr 增加 4 MiB 上限，避免异常工具耗尽内存。
+- 下载器写盘拒绝符号链接（见「修复」）。读侧（catalog 缓存）原本已有防护，
+  至此读写两侧对称。
 
 ### 内部
 
@@ -47,8 +71,15 @@
 - `catalog_stats._build_type_stats` 提升为公开的 `build_type_stats` 并纳入顶层 API。
 - `user_config_dir()` 改名为 `prism-sync` 目录，仍会读取旧 `prism-auto` 目录。
 - 补齐 `GetVersion` gRPC 链路与 HTTP 重试/退避的单测。
-- 接入 `pytest-cov`（覆盖率 88%，CI 要求 ≥ 85%）与 GitHub Actions
+- 接入 `pytest-cov`（覆盖率 88.37% → **89.31%**，CI 要求 ≥ 85%）与 GitHub Actions
   （Python 3.11–3.14 × Linux/macOS/Windows）。
+- 补齐三处此前无测试保障的路径：`x-goog-hash` 的 MD5 **拒绝**分支
+  （此前把它改成 `if False` 仍有 1034 个测试全绿，而生产走的正是这条）、
+  `fetch_profile_bytes`（公网入口，零测试零调用方）、以及 `download()` 写盘失败
+  的语义。
+- 替换三个空测试：`test_single_entry` 与 `test_decrypt_and_decompress` 的
+  函数体原为 `pass`（注释写着 "skip complex binary test for now"），
+  `test_download_fails_when_write_fails` 有 0 个断言且吞掉所有异常。
 - 新增 `AGENTS.md`、`CONTRIBUTING.md`、`SECURITY.md`；过程性审计文档
   归档至 `docs/audits/`。
 
