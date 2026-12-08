@@ -23,16 +23,21 @@ def _profile(version: str = "9.9.9") -> dict[str, VersionProfile]:
 
 
 def _point_config_dir_at(monkeypatch: pytest.MonkeyPatch, root: Path) -> Path:
-    """Make :func:`user_config_dir` resolve under ``root`` on any platform.
+    """Point :func:`user_config_dir` at ``root`` and return what it resolved to.
 
     ``user_config_dir`` branches on ``os.name``/``sys.platform``, which cannot be
-    faked safely (pathlib would try to instantiate the other platform's Path
-    class).  Instead the environment variable that branch actually reads is
-    redirected, so the real code path runs on the real platform.
+    faked safely (pathlib would then try to instantiate the other platform's
+    Path class).  Instead every environment variable the branch reads is
+    redirected -- ``APPDATA`` on Windows, ``XDG_CONFIG_HOME`` on Linux, and
+    ``HOME`` for the macOS ``~/Library/Application Support`` path -- and the
+    caller compares against the real return value rather than assuming which
+    branch ran.
     """
+    monkeypatch.setenv("HOME", str(root))
+    monkeypatch.setenv("USERPROFILE", str(root))
     monkeypatch.setenv("APPDATA", str(root))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(root))
-    return root
+    return user_config_dir()
 
 
 @pytest.fixture(autouse=True)
@@ -88,10 +93,10 @@ class TestResolveProfilesPath:
         monkeypatch.setattr("prism_sync.version.project_root", lambda: tmp_path)
         config = _point_config_dir_at(monkeypatch, tmp_path / "config")
 
-        assert (
-            resolve_profiles_path()
-            == config / CONFIG_DIR_NAME / "version_profiles.json"
-        )
+        assert config.name == CONFIG_DIR_NAME
+        resolved = resolve_profiles_path()
+        assert resolved.parent == config
+        assert resolved.name == "version_profiles.json"
 
     def test_reads_a_legacy_config_directory(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -100,7 +105,8 @@ class TestResolveProfilesPath:
         monkeypatch.chdir(tmp_path)
         monkeypatch.setattr("prism_sync.version.project_root", lambda: tmp_path / "p")
         config = _point_config_dir_at(monkeypatch, tmp_path / "config")
-        legacy = config / LEGACY_CONFIG_DIR_NAME
+        # The legacy directory is a sibling of the current one.
+        legacy = config.parent / LEGACY_CONFIG_DIR_NAME
         legacy.mkdir(parents=True)
         (legacy / "version_profiles.json").write_text("{}", encoding="utf-8")
 
