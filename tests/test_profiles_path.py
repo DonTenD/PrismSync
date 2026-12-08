@@ -22,11 +22,39 @@ def _profile(version: str = "9.9.9") -> dict[str, VersionProfile]:
     return {version: VersionProfile(game_version=version, version_hash="a" * 40)}
 
 
+def _point_config_dir_at(monkeypatch: pytest.MonkeyPatch, root: Path) -> Path:
+    """Make :func:`user_config_dir` resolve under ``root`` on any platform.
+
+    ``user_config_dir`` branches on ``os.name``/``sys.platform``, which cannot be
+    faked safely (pathlib would try to instantiate the other platform's Path
+    class).  Instead the environment variable that branch actually reads is
+    redirected, so the real code path runs on the real platform.
+    """
+    monkeypatch.setenv("APPDATA", str(root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(root))
+    return root
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Keep ``resolve_profiles_path`` from reading the real user config."""
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("APPDATA", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
+
+
 class TestUserConfigDir:
-    def test_uses_the_current_brand(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """The directory must match the shipped command name."""
-        monkeypatch.setattr("prism_sync.version.os.name", "nt")
-        monkeypatch.setenv("APPDATA", r"C:\Users\tester\AppData\Roaming")
+    def test_uses_the_current_brand(self, tmp_path: Path) -> None:
+        """The directory must match the shipped command name.
+
+        Asserted without faking ``os.name``: pathlib builds a concrete
+        ``WindowsPath``/``PosixPath`` from the real platform, so patching
+        ``os.name`` makes it raise ``NotImplementedError`` on the other one.
+        """
         assert user_config_dir().name == CONFIG_DIR_NAME
         assert CONFIG_DIR_NAME == "prism-sync"
 
@@ -55,25 +83,24 @@ class TestResolveProfilesPath:
     def test_falls_back_to_the_current_config_dir(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr("prism_sync.version.os.name", "nt")
         """With nothing on disk, the write location is the current brand."""
         monkeypatch.chdir(tmp_path)
         monkeypatch.setattr("prism_sync.version.project_root", lambda: tmp_path)
-        monkeypatch.setenv("APPDATA", str(tmp_path / "config"))
-        resolved = resolve_profiles_path()
+        config = _point_config_dir_at(monkeypatch, tmp_path / "config")
+
         assert (
-            resolved == tmp_path / "config" / CONFIG_DIR_NAME / "version_profiles.json"
+            resolve_profiles_path()
+            == config / CONFIG_DIR_NAME / "version_profiles.json"
         )
 
     def test_reads_a_legacy_config_directory(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr("prism_sync.version.os.name", "nt")
         """A profile left in ``prism-auto`` is still discovered."""
         monkeypatch.chdir(tmp_path)
         monkeypatch.setattr("prism_sync.version.project_root", lambda: tmp_path / "p")
-        monkeypatch.setenv("APPDATA", str(tmp_path / "config"))
-        legacy = tmp_path / "config" / LEGACY_CONFIG_DIR_NAME
+        config = _point_config_dir_at(monkeypatch, tmp_path / "config")
+        legacy = config / LEGACY_CONFIG_DIR_NAME
         legacy.mkdir(parents=True)
         (legacy / "version_profiles.json").write_text("{}", encoding="utf-8")
 
