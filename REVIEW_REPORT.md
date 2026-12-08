@@ -1127,3 +1127,120 @@ pytest --cov --cov-fail-under=85  ✅ 1072 passed, 89.31%
 ### 15.6 可以推送
 
 推送后只需观察首跑结果；**无需再开一轮审查**。
+
+---
+
+## 16. CI 首跑结果与暴露的三个真实问题
+
+**最终状态：13/13 job 全绿**（`c5293f1`，run [48128861903](https://github.com/DonTenD/PrismSync/actions/runs/48128861903)）。
+
+```
+[PASS] lint / types / tests (macos-latest,   py3.11 / 3.12 / 3.13 / 3.14)
+[PASS] lint / types / tests (ubuntu-latest,  py3.11 / 3.12 / 3.13 / 3.14)
+[PASS] lint / types / tests (windows-latest, py3.11 / 3.12 / 3.13 / 3.14)
+[PASS] tests must not use the real network
+```
+
+**但首跑是红的（9/13 失败）**，且暴露的问题全部有价值——正是第 15.5 节预判的"红了是预期，是这次修复的价值"。
+
+### 16.1 首跑失败概览
+
+| run | 结果 | 失败 job |
+|---|---|---|
+| `a081b07`（首次） | 9 fail / 4 pass | ubuntu × 4、macos × 4、no-network-guard |
+| `d4885a3` | 4 fail / 9 pass | macOS × 4 |
+| `4fe83a0` | 1 fail / 12 pass | macOS 3.11（**runner 容量不足**，非代码问题） |
+| `c5293f1` | **0 fail / 13 pass** | — |
+
+**失败模式本身就给了线索**：Windows 4/4 绿、Linux+macOS 8/8 红。这不是版本差异，是平台差异。
+
+### 16.2 问题一（P1）：测试伪造 `os.name`，只在 Windows 成立
+
+**根因**：
+
+```python
+monkeypatch.setattr("prism_sync.version.os.name", "nt")
+```
+
+`user_config_dir()` 用 `os.name` 分支。在 Windows 上把它改成 `"nt"` 是**无操作**，所以本地全绿；在 Linux/macOS 上，`pathlib` 随后会尝试构造 `WindowsPath`：
+
+```
+NotImplementedError: cannot instantiate 'WindowsPath' on your system
+```
+
+影响 3 个测试 × 8 个 job：`test_uses_the_current_brand`、`test_falls_back_to_the_current_config_dir`、`test_reads_a_legacy_config_directory`。
+
+**为什么本地发现不了**：整个第二、三轮审查都在 Windows 单机上跑。这是**唯一未覆盖的维度**，第 15.5 节已预判，但预判的方向（macOS symlink / Linux os.replace）是错的，真正的坑是我自己新写的测试。
+
+**修复**：不再伪造平台，改为重定向该分支真正读取的环境变量（`APPDATA` / `XDG_CONFIG_HOME` / `HOME`），让真实代码路径在真实平台上运行。
+
+### 16.3 问题二（P2）：macOS 的 config 目录来自 `Path.home()`，不看 `XDG_CONFIG_HOME`
+
+第一版修复只设置了 `APPDATA` 与 `XDG_CONFIG_HOME`，Linux 全绿但 **macOS 4 个 job 仍红**：
+
+```python
+elif sys.platform == "darwin":
+    root = Path.home() / "Library" / "Application Support"   # ← 只读 HOME
+```
+
+**修复**：helper 额外设置 `HOME`/`USERPROFILE`，并**返回 `user_config_dir()` 的真实解析结果**，让断言与实现解耦（不重复拼接 `prism-sync`、不假设分支形状）。
+
+顺带发现：原断言 `config / CONFIG_DIR_NAME / "version_profiles.json"` 在 **Windows 上也是错的**（`APPDATA` 本身就是 config 根，再拼一次品牌名就成了 `.../config/prism-sync/prism-sync`），只是本地恰好没跑到那条断言。改成比较 `resolved.parent == config` 后两侧都对。
+
+### 16.4 问题三（面试用）：`| tail` 会掩盖 pytest 的退出码
+
+定位过程中我写了诊断 workflow，第一版这样写：
+
+```yaml
+run: uv run pytest ... 2>&1 | tail -60
+```
+
+它**报告成功**，而同一份代码在 CI 里失败——因为 bash 默认不启用 `pipefail`，管道退出码取自 `tail`（0），pytest 的 1 被吞掉。
+
+**这是我差点被误导的地方**：如果我采信那个"成功"，就会得出"Linux 没问题"的错误结论并继续瞎猜。加上 `set -o pipefail` 后立刻稳定复现。
+
+> **教训**：诊断脚本本身也可能假绿。任何 `cmd | tail` 形式的 CI 步骤都必须 `set -o pipefail`。
+
+### 16.5 问题四（基础设施，非缺陷）：macOS runner 容量
+
+`4fe83a0` 的 macOS 3.11 失败信息：
+
+```
+The job was not acquired by Runner of type hosted even after multiple attempts
+notice: Due to capacity constraints, jobs targeting macOS arm64 runners
+        may experience longer queue times.
+```
+
+GitHub 免费额度下 macOS runner 排队紧张，**不是代码问题**。重跑即绿。
+
+### 16.6 一次误判记录
+
+`45c49a9` 的 macOS 4 个 job 显示 `cancelled` 而非 `fail`——因为我紧接着推送了移除诊断 workflow 的提交，`concurrency.cancel-in-progress: true` 取消了上一轮。**看到 `cancelled` 应先确认不是自己推太快**，而不是当成失败排查。
+
+### 16.7 判定
+
+| 维度 | 结论 |
+|---|---|
+| CI | ✅ 13/13 全绿 |
+| 首跑发现的问题 | 全部为**测试自身**的跨平台假设错误，**无生产代码缺陷** |
+| 生产代码 | 三轮审查 + 变异测试后未再发现问题 |
+| 该轮是否闭环 | ✅ |
+
+**推送历史**（`3c2c704` 之后）：
+
+```
+c5293f1 chore: trigger a clean CI run after the diagnostic workflow was removed  ← CI 全绿
+45c49a9 ci: remove the temporary diagnostic workflow
+4fe83a0 fix(tests): resolve the config dir instead of assuming its shape
+e700029 ci: temporary macOS diagnostic
+d4885a3 fix(tests): stop faking os.name, which only worked on Windows
+```
+
+**说明**：中间的 `34de2e3` / `8386662` 等诊断提交已在历史中（`diagnose.yml` 已删除），只影响 CI 运行次数，不影响代码。
+
+### 16.8 下次触发条件（更新）
+
+沿用 12.6 / 13.6，新增：
+
+- **任何用 `monkeypatch` 伪造 `os.name` / `sys.platform` / `Path.home()` 的测试**——这类测试在作者平台上必然通过，只能靠多 OS CI 发现；
+- **任何 `cmd | tail` 形式的 CI 步骤**——必须 `set -o pipefail`，否则退出码被吞。
