@@ -127,7 +127,10 @@ def decode_catalog(seed: int, label_crc: int, size: int, blob: bytes) -> bytes:
     plain = aes_ctr_decrypt(blob, digest[:16], digest[4:20])
     try:
         raw = decompress_lz4_all(plain)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
+        # ``lz4.frame`` raises RuntimeError for a corrupt header (wrong key,
+        # truncated frame), and ValueError for our own guards.  Both mean the
+        # same thing here: the payload cannot be decoded.
         raise CatalogFormatError(f"LZ4 decompression failed: {exc}") from exc
 
     if len(raw) < 2:
