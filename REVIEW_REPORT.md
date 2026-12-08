@@ -460,3 +460,670 @@ uv run pytest -q --cov --cov-fail-under=85
 
 > 注：工作区改动**未提交**（也未暂存），以便你早上先审阅再按需拆分为多个提交。
 > 特别注意：`src/prism_sync/py.typed` 目前仍是未跟踪文件，首次提交时不要漏掉。
+
+---
+
+## 12. 增量审查（第二轮，聚焦 CI 首跑、保留项与依赖）
+
+**审查范围**：仅 `3c2c704` 之后的增量，以及第 11 节遗留的 6 项保留决策。
+第 11 节已闭环的条目不再复核。
+
+### 12.1 结论先行
+
+> **需修复**（不是"可合并"，也不是"无需再审"）。
+>
+> 代码质量本身可合并——`3c2c704` 在 3.11/3.12/3.13/3.14 四个解释器上逐项通过四门禁。
+> 但 **CI 流水线有 1 个 P1 缺陷会让矩阵静默假绿**，必须在首次推送前修掉，
+> 否则 12 个 job 的绿灯不提供任何 3.12–3.14 的保障。另有 1 个 P2（空测试）。
+>
+> 修复后即可推送，无需再开一轮审查。
+
+### 12.2 第 1 项：CI 首跑结果
+
+**无法获取真实运行记录**——缺少前置条件，不是"全绿"：
+
+```
+$ git branch -vv
+* main 3c2c704 [origin/main: ahead 3] ...
+$ git log --oneline origin/main -1
+d20eee4 feat(cli): add an interactive menu for common actions
+$ command -v gh || echo "(gh 未安装)"
+(gh 未安装)
+$ ls .github/workflows/            # 文件存在，但从未被触发
+ci.yml
+```
+
+三个提交**仍在本地**（`ahead 3`），`origin/main` 停在 `d20eee4`，因此 CI 从未运行。
+
+**替代证据（本地复现矩阵的 Python 维度）**：本机装有 3.11–3.14 全部解释器，逐个建独立
+venv 并跑 CI 的四条命令，结果全绿：
+
+| Python | ruff | format | mypy | pytest |
+|---|---|---|---|---|
+| 3.11（仓库 .venv） | ok | ok | ok | 1034 passed / 88.37% |
+| 3.12.16 | ok | ok | ok | 1034 passed / 88.37% |
+| 3.13.18 | ok | ok | ok | 1034 passed / 88.37% |
+| 3.14.10 | ok | ok | ok | 1034 passed / 88.37% |
+
+**但这条路有个陷阱，见 12.3 的 P1-1：我建的 venv 是显式 `--python` 指定的，
+CI 里没有这一步。**
+
+**OS 维度无法本地覆盖**（Windows 单机）。静态排查后未发现 Linux/macOS 专属风险：
+
+| 检查点 | 结论 | 证据 |
+|---|---|---|
+| 路径分隔符硬编码 | 无 | `grep -rn '\\\\' src/prism_sync/*.py` 无结果；全部经 `PurePosixPath`/`Path` |
+| Windows 专有路径假设 | 仅 1 处且有分支 | `version.py:286` `os.environ.get("APPDATA")`，仅在 `os.name == "nt"` 时走 |
+| `chmod` 只读测试 | Linux 上行为**更强**（真的会 EACCES），不会误红 | `test_disk_space_handling.py:154` |
+| `symlink_to` 无权限 | 有 `except OSError: pytest.skip` 保护 | `test_catalog_client.py:204-214` |
+| `os.replace` 语义 | POSIX 更宽松（可跨进程覆盖），不会比 Windows 更易失败 | `_fsutil.py:43`、`state.py:141` |
+| 大小写敏感文件系统 | 未发现依赖大小写不敏感的代码 | 文件名全部来自 catalog 的 `real_name`（base32，大小写混合但唯一） |
+
+### 12.3 新问题
+
+#### 🔴 P1-1 — CI 的 Python 矩阵是假的：`.python-version` 劫持了所有 job
+
+**问题**：`.python-version` 写死 `3.11`，而 workflow 调 `uv sync --frozen` 时**没有传 `-p`**。
+`uv sync` 优先读项目级 `.python-version`，于是 `setup-uv` 辛苦装的 3.12/3.13/3.14 全被忽略，
+12 个 job 实际都跑 3.11。
+
+**证据（实测）**：
+
+```bash
+$ cat .python-version
+3.11
+
+# 在干净目录用 lock + .python-version 建环境
+$ cp pyproject.toml uv.lock .python-version README.md /tmp/t/ && cd /tmp/t
+$ UV_FROZEN=1 uv sync --quiet
+$ .venv/Scripts/python.exe -c "import sys; print(sys.version.split()[0])"
+3.11.18                      # ← 尽管宿主默认是 3.14
+
+$ rm -rf .venv && uv sync --quiet -p 3.14
+$ .venv/Scripts/python.exe -c "import sys; print(sys.version.split()[0])"
+3.14.10                      # ← 显式 -p 才覆盖
+```
+
+**影响**：3.12/3.13/3.14 的兼容性**零覆盖**，且表现为全绿，比红更危险。
+`pyproject.toml` 声明了 `Programming Language :: Python :: 3.14` classifier，这个声明目前无任何验证。
+
+**修复**（任选其一，推荐 A）：
+
+```yaml
+# A. 让 uv 用矩阵指定的解释器（最小改动）
+- name: Sync dependencies
+  run: uv sync --frozen --python ${{ matrix.python }}
+
+# B. 若坚持用 .python-version，则必须删掉矩阵的 python 维度，并删 3.12–3.14 classifier
+```
+
+#### 🟠 P1-2 — CI 的 lock 一致性检查不存在（`uv sync --frozen` 不会因 lock 过期而失败）
+
+**问题**：workflow 依赖 `UV_FROZEN=1` + `--frozen` 来保证"依赖锁定即测试内容"，但实测它
+**在 lock 与 `pyproject.toml` 不一致时返回 0**，静默按旧 lock 装环境。
+
+**证据（实测）**：临时往 `pyproject.toml` 加一个不存在的依赖后：
+
+```bash
+$ UV_FROZEN=1 uv sync --frozen >/dev/null 2>&1; echo "EXIT=$?"
+EXIT=0                                    # ← 假通过
+$ uv lock --check >/dev/null 2>&1; echo "EXIT=$?"
+EXIT=1                                    # ← 真实的一致性检查
+```
+
+**影响**：改了 `pyproject.toml` 却忘记 `uv lock`，CI 会用它并未包含的依赖跑测试，
+`--cov-fail-under` 与 import 结果都可能失真。
+
+**修复**：在 `Sync dependencies` 之前加一步：
+
+```yaml
+- name: Verify lockfile is current
+  run: uv lock --check
+```
+
+#### 🟡 P2-1 — `test_download_fails_when_write_fails` 没有任何断言
+
+**证据**：该函数体（`tests/test_disk_space/test_disk_space_handling.py:117-178`）
+`grep -c "assert"` = **0**，且注释自认：
+
+```python
+# Download should fail with PermissionError or similar
+# Note: This may not raise on all platforms, so we make it optional
+with contextlib.suppress(OSError, PermissionError, DownloadError):
+    downloader.download(asset)
+    # If it doesn't fail, that's okay for this test
+```
+
+它在任何平台上都必然通过，只贡献行数不贡献保障。同文件的
+`test_state_not_written_on_failure` 有真实断言，说明这不是文件整体风格问题。
+
+**修复**：改为确定性失败（mock `Path.open` 抛 `OSError(errno.ENOSPC)`），断言
+`DownloadResult` 未被产出且 `.part.*` 残留被清理；或直接删除，让"磁盘满"语义
+由已验证的 `plan.py` 空间检查承担。
+
+#### 🟡 P2-2 — `no-network-guard` job 与 `addopts` 完全重复
+
+`pyproject.toml` 的 `addopts` 已含 `--disable-socket --allow-unix-socket`，CI 那个独立
+job 又显式传同样两个参数跑同一套测试——它不会"额外"断言任何东西（没有 `--allow-hosts`、
+没有独立的 socket 审计），只是把同样的 1034 个用例再跑一遍（3.12/ubuntu）。
+
+**建议**：要么删除该 job，要么让它真正不同（例如 `--allow-hosts=127.0.0.1` 收紧到只允许
+loopback，或对测试代码做 `import socket` 的静态检查）。当前形态属于"看起来加固了"。
+
+### 12.4 第 2 项：「有意保留 6 项」复核
+
+| 项 | 仍成立？ | 本轮评估 | 还债优先级 |
+|---|---|---|---|
+| **P-1 读路径** | ✅ 成立 | **风险已量化但可控**。实测 63 MB / 194,507 条：`json.loads` 峰值内存 **240 MB（3.8×）**，耗时 0.84 s（tracemalloc 开启时 2.56 s）。**触发条件**：仅在 `sync` / `--dry-run` 启动时一次，不随资源数线性叠加到循环里。**升级条件**：状态文件 > 200 MB（约 60 万条）或目标环境内存 < 512 MB 时，240 MB 峰值会变成实际问题。 | **P3（观察）**：现在不值得动。记一个阈值即可，不需要现在就迁 SQLite。 |
+| **mypy override** | ✅ 成立，但**可部分还债** | 实测关掉 override 后总共 **67 个错误**（`mypy` 输出 `Found 67 errors in 3 files`）。其中 **12 个（18%）是纯噪音**，改法极简：`cli_module.sys` ×6、`cli_module.VersionProfile` ×5、`cli_module.save_profiles` ×1 改为从 `sys` / `prism_sync.models` / `prism_sync.version` 直接导入。剩下 23−12=11 个 `attr-defined` 才是真正的 monkeypatch 固有开销。 | **P2（低成本）**：12 处改动可把 override 从 7 个错误码缩到 5 个，且不触及任何断言逻辑。建议作为独立小提交。 |
+| **A-4 `SyncOptions` 死代码** | ⚠️ **升级为误导性 API** | 不只是"无人调用"——它**已经漂移**：`SyncOptions` 有 11 个 `sync_resources` 不认识的字段（`prune`/`catalog_only`/`no_localizetext`/`dry_run`/`stats_only` 属未实现功能），又缺 7 个真实参数（`selection`/`state_path`/`stop_event`/`on_progress`/`use_cache`/`writable`/`refresh`）。任何人照着它写代码都会踩空。`HttpCatalogClientError` 同属此类（定义后从未抛出）。 | **P2（文档级）**：不必删（破坏 API），但应在 docstring 标注 `Not implemented / superseded by sync_resources(**kwargs)`，或降级为 `_models_legacy` 不导出。 |
+| P-3 catalog 并行 | ✅ 成立 | 无新证据；仅 3 个 catalog，收益 < 风险。 | P3，维持。 |
+| E-2 菜单默认目录 | ✅ 成立 | 本项目路线是"源码检出优先"，`project_root()` 语义合理。 | P3，维持。 |
+| P-5 无状态文件判定 | ✅ 成立 | 属行为语义选择，非缺陷。 | P3，维持。 |
+
+**结论**：6 项保留决策**全部仍成立**，但其中 2 项（mypy override、A-4）的还债成本比第 11 节
+描述的低，建议顺手处理；P-1 从"未解决"降级为"有阈值可观察"。
+
+### 12.5 第 3 项：依赖升级 diff
+
+**无内容可审**。
+
+```bash
+$ git log --oneline --all --grep="deps"
+(空)
+$ git diff 3c2c704..HEAD --stat -- uv.lock
+(空)
+$ grep -E '^name = "(cryptography|grpcio|httpx)"' -A1 uv.lock | grep version
+cryptography = "50.0.2"   grpcio = "1.85.1"   httpx = "0.28.1"
+```
+
+lock 与 `3c2c704` 完全一致，未有 `chore(deps)` 提交。上一轮提到的
+"`uv pip compile` 给 cryptography 51 / grpcio 1.86 / httpx 0.29，lock 仍是 50/1.85/0.28"
+这一差异**保持原状**，仍按上一轮结论：属独立升级任务，不在本轮范围。
+
+### 12.6 判定与下次触发条件
+
+| 维度 | 判定 |
+|---|---|
+| 代码可合并性 | ✅ 可合并（3.11–3.14 本地全绿，OS 维度无静态风险） |
+| CI 可推送性 | ❌ **修完 P1-1、P1-2 再推**，否则 12 个绿灯无意义 |
+| 是否需再开一轮审查 | **不需要**。修完 P1-1/P1-2 后直接推送，看首跑即可 |
+
+**下次增量审查的触发条件**（满足任一即可开）：
+
+1. CI 在 GitHub 上首次运行完成，且**出现红 job**（届时按 job/步骤定位）；
+2. 出现新的 `chore(deps)` 或 lock 刷新提交（需审 cryptography/grpcio/httpx 的 diff）；
+3. 实现 12.4 中建议的 mypy override 还债或 `SyncOptions` 处置（改动虽小但触及公开导出面）；
+4. 状态文件超过 200 MB（P-1 阈值）或引入 `--prune` / MasterData / 本地化（会新增写路径）；
+5. 任何修改 `sync_if_needed` / `sync_resources` 签名或状态文件格式的提交。
+
+**不构成触发条件的**：文档措辞、注释、CI 里非门禁步骤的调整、测试重命名。
+
+---
+
+## 13. 全量审查（第三轮）
+
+**范围**：`3c2c704` 全部代码（`src/prism_sync/` 22 模块 6,236 行 + `tests/` 26,000 行），
+以及文档、CI、依赖。方法：逐文件阅读 + **变异测试**（主动注入缺陷验证测试有效性）+ 端到端复现。
+
+### 13.1 结论先行
+
+> **需修复**（2 项 P1）。代码主体质量高，路径安全、提取器判据、marker 写入等关键逻辑
+> 的测试防护经变异测试验证**有效**。但发现两处实质缺陷：
+>
+> 1. **P1：`x-goog-hash` 的 MD5 拒绝逻辑零测试覆盖** —— 变异后 1034 个测试全绿，
+>    而这是下载链路的完整性保障之一。
+> 2. **P1：下载器写盘跟随符号链接** —— 可被端到端复现为"覆写输出目录外的文件"。
+>
+> 另有 P2 3 项、P3 6 项。修完 P1 即可合并；P2 建议同批处理。
+
+**门禁基线（本轮开始与结束各测一次，均绿）**：`ruff` / `format` / `mypy`（66 文件）
+/ `pytest 1034 passed` / 覆盖率 88.37%。
+
+### 13.2 变异测试结果（本轮核心证据）
+
+对 10 个关键逻辑点注入缺陷，观察测试是否报警：
+
+| 变异点 | 测试反应 | 判定 |
+|---|---|---|
+| `crc.root_label_crc` 分隔符 `:` → `-` | 2 failed | ✅ 有效 |
+| `catalog_entry_to_asset` 移除 `is_relative_to` 校验 | 1 failed | ✅ 有效 |
+| `sanitize_relative` 不再拒绝 `..` | 7 failed | ✅ 有效 |
+| `sanitize_relative` 不再拒绝 Windows 保留名 | 5 failed | ✅ 有效 |
+| `hosttools` 接受 `confidence != "high"` | 7 failed | ✅ 有效 |
+| `hosttools` 接受非空 `warnings` | 1 failed | ✅ 有效 |
+| `write_local_version` 变为空操作 | 24 failed | ✅ 有效 |
+| `_RETRYABLE_STATUS` 移除 503 | 3 failed | ✅ 有效 |
+| `state` 流式写入跳过布局校验 | 1 failed | ✅ 有效 |
+| **`_verify_raw_md5` 的 `x-goog-hash` 分支拒绝逻辑 → `if False`** | **0 failed** | ❌ **无效** |
+
+第 10 行即 13.3 的 P1-1。
+
+### 13.3 新问题
+
+#### 🔴 P1-1 — `x-goog-hash` 的 MD5 拒绝路径完全没有测试
+
+**证据**：
+
+```python
+# src/prism_sync/downloader.py:627-641
+if expected_b64:                      # ← x-goog-hash: md5=... 分支
+    ...
+    if digest != expected:            # :634 ← 变异为 if False 后 0 个测试失败
+        raise Md5MismatchError(...)
+else:                                 # ← ETag 分支
+    if expected_hex is not None and actual_hex != expected_hex:
+        raise Md5MismatchError(...)
+```
+
+测试分布：
+
+```bash
+$ grep -rn "x-goog-hash" tests/*.py
+tests/test_downloader.py:215        # 仅解析测试
+tests/test_downloader.py:1091       # test_goog_hash_md5_is_verified
+tests/test_downloader.py:1098
+$ grep -rn "_verify_raw_md5" tests/*.py
+(空)
+```
+
+`test_goog_hash_md5_is_verified` 只断言**匹配时通过**：
+
+```python
+# tests/test_downloader.py:1088-1102
+def test_goog_hash_md5_is_verified(tmp_path):
+    """``x-goog-hash`` md5 takes precedence over the ETag."""
+    md5_b64 = base64.b64encode(hashlib.md5(body).digest()).decode()
+    client = FakeHttpClient([FakeResponse(200, body, {"x-goog-hash": f"md5={md5_b64}", "etag": "nope"})])
+    result = AssetDownloader(client).download(asset)
+    assert result.raw_md5 == hashlib.md5(body).hexdigest()   # ← 只验成功路径
+```
+
+而 3 个 `Md5MismatchError` 断言（`test_downloader.py:758`、
+`test_downloader_boundaries.py:117`、`:200`）全部走 **ETag 分支**
+（headers 里只有 `etag`，没有 `x-goog-hash`），因此覆盖不到 `expected_b64` 分支。
+
+**影响**：GCS 对每个对象都返回 `x-goog-hash`（实测 194,507/194,507 条都有，
+见第 11 节），因此**生产上走的是无测试保护的那条分支**。若该比较被误改
+（如大小写、base64 解码、提前 return），损坏的下载会被当作成功写盘且记录状态，
+后续 `--deep` 才会发现——而 `--deep` 不是默认行为。
+
+**修复**（约 15 行测试）：
+
+```python
+def test_goog_hash_mismatch_is_rejected(tmp_path: Path) -> None:
+    body = b"payload"
+    wrong = base64.b64encode(hashlib.md5(b"other").digest()).decode()
+    asset = make_asset(tmp_path, make_entry(len(body)))
+    client = FakeHttpClient([FakeResponse(200, body, {"x-goog-hash": f"md5={wrong}"})] * 4)
+    with pytest.raises(DownloadError) as excinfo:
+        AssetDownloader(client).download(asset)
+    assert isinstance(excinfo.value.__cause__, Md5MismatchError)
+    assert not Path(asset.output_path).exists()
+```
+
+#### 🔴 P1-2 — 下载器写盘跟随符号链接，可覆写输出目录外的任意文件
+
+**证据（端到端复现，走完整 `download()` 路径）**：
+
+```python
+victim = tmp / "outside.txt";  victim.write_text("PRECIOUS")
+outdir = tmp / "assets" / "raw";  outdir.mkdir(parents=True)
+(outdir / "a.bin.part.raw").symlink_to(victim)   # 攻击者预先放置
+AssetDownloader(client_with_valid_md5).download(asset)
+# → victim 内容变为 b"evil-payload-1234"
+```
+
+实测输出：
+
+```
+victim 原值 : PRECIOUS
+victim 现在 : evil-payload-1234
+被覆写? True
+```
+
+**根因**：`downloader.py` 有两处以**固定文件名 + 跟随链接**的方式打开：
+
+```
+581:  with raw_part.open(mode) as output:      # mode = "wb" / "ab"
+671:  with tmp_part.open("wb") as handle:
+```
+
+对比其余写路径**都是安全的**：
+
+| 位置 | 写入方式 | 是否跟随链接 |
+|---|---|---|
+| `_fsutil.write_json_atomic` | `mkstemp` + `os.replace` | ❌ 否（安全） |
+| `state.py:141` | `mkstemp` + `os.replace` | ❌ 否（安全） |
+| `catalog_client._read_catalog_cache` | 读前 `is_symlink()` 检查 | ❌ 否（读侧已防护） |
+| **`downloader.py:581 / 671`** | `Path.open()` 直开 | ✅ **是** |
+
+**防护不对称**：读侧（catalog 缓存）有 `is_symlink()` 检查，写侧完全没有。
+`grep -n "is_symlink" src/prism_sync/downloader.py src/prism_sync/state.py src/prism_sync/_fsutil.py`
+→ 无任何匹配。
+
+**可利用前提**：攻击者已能在输出目录内创建文件（例如多用户机器、共享挂载、
+或同步目录来自不可信来源）。属于**降低了本地攻击门槛**的问题，而非远程可利用。
+
+**修复**（二选一，推荐 A）：
+
+```python
+# A. 打开前拒绝符号链接（与读侧对称）
+@staticmethod
+def _unlink_if_symlink(path: Path) -> None:
+    if path.is_symlink():
+        LOGGER.warning("refusing to write through a symlink: %s", path)
+        path.unlink()
+
+# 在 581 / 671 之前各调用一次
+self._unlink_if_symlink(raw_part)
+self._unlink_if_symlink(tmp_part)
+
+# B. 用 os.open(..., O_NOFOLLOW) 打开（POSIX 完整；Windows 需 FILE_FLAG_OPEN_REPARSE_POINT）
+```
+
+#### 🟡 P2-1 — 两个测试函数体是 `pass`（伪装成通过）
+
+```python
+# tests/test_catalog.py:148
+def test_single_entry(self) -> None:
+    """Test parsing catalog with single entry."""
+    # ... 12 行说明如何构造二进制 ...
+    # For now, just test that the function exists and can be called
+    pass  # Skip complex binary test for now          ← 从未执行任何断言
+
+# tests/test_catalog.py:177
+def test_decrypt_and_decompress(self) -> None:
+    # This requires actual encrypted LZ4 data
+    # For now, just test that the function exists
+    pass                                              ← 同上
+```
+
+**影响**：`parse_catalog` 单条目路径与 `decode_catalog` 往返路径**名义上有测试、
+实际上没有**。覆盖率里它们算作"已覆盖"（函数被 import），掩盖了真实缺口。
+`catalog.py` 覆盖率 83% 中的未覆盖行（160-166、186-197、208 等）
+正是这两处本该覆盖的逻辑。
+
+**修复**：`tests/helpers/catalog_builder.py` 已有 `SyntheticCatalog`，可以直接用它构造
+单条目 catalog 断言 `parse_catalog` 的结果；`decode_catalog` 用 builder 的
+`add_catalog` 产出真实密文再解回来。两者都只需约 10 行。**或**直接删除这两个空测试，
+避免虚假安全感。
+
+#### 🟡 P2-2 — `run_sync` 把一切异常压平成退出码 5，无法区分原因
+
+```python
+# src/prism_sync/cli.py:1786-1788
+except Exception as exc:
+    console.error(f"synchronization failed: {exc}")
+    return EXIT_SYNC          # 所有非 KeyboardInterrupt 异常
+```
+
+实测以下异常全部变成同一个 `5`：
+
+```
+UnsupportedResourceType(99)  -> 退出码 5（"资源类型不支持"）
+CatalogTreeError("x")        -> 退出码 5（"catalog 树异常"）
+DownloadError("x")           -> 退出码 5（"下载失败"）
+OSError("disk full")         -> 退出码 5（"磁盘满"）
+```
+
+`run_dry_run`（`:834`）与 `run_list_types`（`:959`）同样模式（且都经
+`_catalog_error` 统一成 5）。文档 `usage.md` 的退出码表把 5 定义为"同步过程异常"，
+语义上说得通，但**脚本无法据此判断该重试、该换磁盘、还是该升级版本**。
+
+**修复（低成本）**：在 `except Exception` 前增加 1–2 个具体分支：
+
+```python
+except UnsupportedResourceType as exc:
+    console.error(f"catalog uses a resource type this build does not know: {exc}")
+    return EXIT_SYNC       # 或新增 EXIT_UNSUPPORTED = 7
+except OSError as exc:
+    console.error(f"cannot write the output directory: {exc}")
+    return EXIT_SYNC
+```
+
+#### 🟡 P2-3 — `fetch_profile_bytes` / `load_profiles_from_bytes` 是未测试的公网入口
+
+两者都从**网络/外部字节**解析 profile，且都在顶层 `__all__` 中导出：
+
+```bash
+$ grep -rn "fetch_profile_bytes" src/ tests/ --include=*.py
+src/prism_sync/version.py:420:def fetch_profile_bytes(      ← 定义
+src/prism_sync/__init__.py:68:  fetch_profile_bytes,        ← 导出
+src/prism_sync/__init__.py:137: "fetch_profile_bytes",      ← 导出
+# 无任何调用方、无任何测试
+```
+
+`fetch_profile_bytes` 内含完整 httpx 流式读取 + 1 MiB 上限 + SHA-256 钉扎逻辑
+（`version.py:420-462`，覆盖率报告中 `version.py` 未覆盖行 428-462 几乎全在此函数）。
+这是**安全敏感**（远程拉取配置并校验哈希），却零测试、零使用方。
+
+**建议**：要么用 `httpx.MockTransport` 补 5–6 个测试（超限、哈希不匹配、HTTP 错误、
+正常路径），要么标记为 `@beta` 并在文档中说明未经生产验证。当前状态
+是"导出了看起来可用的东西，但没人验证过"。
+
+### 13.4 次要问题（P3）
+
+| ID | 问题 | 位置 | 建议 |
+|---|---|---|---|
+| P3-1 | `_existing_is_valid(stat=...)` 传参时跳过 `S_ISREG` 检查 | `downloader.py:309-330` | 当前无害（`classify_existing` 已先判），但脆弱；在 `stat is not None` 分支也加一次 `S_ISREG`。 |
+| P3-2 | 无 `--version` | `cli.py` 无 version action | 多数 CLI 标配；`argparse` 加 `action="version", version=__version__` 一行。文档未承诺，故 P3。 |
+| P3-3 | `catalog.py:163-164` 读入 `group_count` 个组名后直接丢弃 | `catalog.py:162-164` | 属协议实现细节（不需要），但有未使用读取成本；加注释说明"仅为对齐偏移"即可。 |
+| P3-4 | 顶层 `__all__` 75 项，含内部细节（`decode_varint`、`crc64`、`build_asset_url`） | `__init__.py` | 无分组、无稳定性标注；建议分 `Public API` / `Advanced` 两段注释。 |
+| P3-5 | 测试中 `cli_module.sys` / `cli_module.VersionProfile` 等 12 处转引为 mypy 增加噪音 | `tests/test_cli*.py` | 见第 12.4 节，改直接导入可把 override 从 7 个错误码缩到 5 个。 |
+| P3-6 | `test_disk_space_handling.py:121` 的 0-assert 测试 | 同文件 | 见第 12 节 P2-1（第二轮已提出，本轮确认仍存在）。 |
+
+### 13.5 审查通过的部分（明确记录，避免重复审查）
+
+以下均经**变异测试或端到端验证**确认有效，后续审查可跳过：
+
+**安全**
+- 路径穿越：`sanitize_relative` 的 `..` / 盘符 / 保留名 / 非法字符 4 类拒绝，变异全部被抓（7 + 5 failed）
+- 输出根校验：`is_relative_to(root_output)` 变异被抓（1 failed）
+- 外部提取器：`confidence` 与 `warnings` 判据变异被抓（7 + 1 failed）
+- 输入上限：`MAX_ENTRIES` / `MAX_STRING_BYTES` / varint ≤10 字节 / catalog magic / `ensure_done`
+- 子进程输出 4 MiB 上限（第 11 节新增，3 用例）
+- 依赖无已知漏洞：`pip-audit --path .venv/Lib/site-packages` → `No known vulnerabilities found`
+
+**正确性**
+- CRC-64/ECMA-182 与 `root_label_crc` 分隔符（2 failed）
+- `write_local_version` 的 marker 语义（24 failed）
+- `_RETRYABLE_STATUS` 集合完整性（3 failed）
+- `state` 流式写入的 5 条回退路径（13 用例，1 failed 变异）
+
+**资源与并发**
+- `HttpClient` 三处使用点全部 `with`
+- `ThreadPoolExecutor` 的 `except BaseException` / `else` 双向 `shutdown`
+- 有界调度窗口（`2 × jobs`）
+
+**文档**
+- 6 个 md 文件间的相对链接全部有效（脚本校验，无缺失）
+- 退出码常量与 `usage.md` 表格一致（`EXIT_*` 定义于 `_console.py:19-34`）
+
+### 13.6 判定
+
+| 维度 | 判定 |
+|---|---|
+| 代码可合并性 | ⚠️ **修完 P1-1、P1-2 后合并** |
+| P1-1（MD5 分支无测试） | 纯测试补充，约 15 行，无行为变更 |
+| P1-2（符号链接跟随） | 约 6 行防护，改动小但触及核心写路径，需补 1 个回归测试 |
+| 建议同批处理 | P2-1（删除或补全 2 个空测试）、P2-2（异常分类）、P2-3（补 `fetch_profile_bytes` 测试） |
+| 是否需再开一轮审查 | 修完后**不需要**；直接跑门禁 + 推送看 CI |
+
+**下次触发条件**：与第 12.6 节相同，另加一条——
+**任何改动 `_verify_raw_md5`、`download()` 的写盘顺序、或 `_existing_is_valid` 的提交**，
+因为这三处是本轮唯二发现测试防护不足的地方。
+
+---
+
+## 14. 第 13 节问题的修复记录
+
+**门禁**：`ruff` ✅ / `format` ✅ / `mypy`（66 文件）✅ / `pytest` **1057 passed** /
+覆盖率 **88.37% → 89.31%**。
+
+### 14.1 P1 修复
+
+| ID | 修复 | 新增测试 | 变异验证 |
+|---|---|---|---|
+| **P1-1** `x-goog-hash` 拒绝无测试 | 未改代码（逻辑本身正确），补 5 个用例：不匹配拒绝、不匹配优先于正确 ETag、匹配通过、仅有 `crc32c` 时不冒充 MD5、非法 base64 拒绝 | `tests/test_downloader.py::TestGoogHashMd5Rejection` | **第 13 节那个"0 failed"的变异现在触发 2 failed** |
+| **P1-2** 写盘跟随符号链接 | `downloader.py` 新增 `_refuse_symlink()`，在 `download()` 打开暂存文件前清除链接；`_prepare_resume()` 也拒绝符号链接并丢弃半成品 | `TestSymlinkRefusal`（8 用例：`.part.raw`/`.part.tmp`/两者/续传/`--force`/resume 早退路径/函数本体幂等性） | 函数本体变异 → 1 failed；resume 检查变异 → 1 failed；调用点变异 → **0 failed（见 14.4 说明）** |
+
+**修复后的行为**（端到端复现）：
+
+```
+植入 .part.raw  → victim: PRECIOUS   (链接被清除，目标未动)
+植入 .part.tmp  → victim: PRECIOUS
+植入两者        → victim: PRECIOUS
+```
+
+### 14.2 P2 修复
+
+| ID | 修复 | 新增测试 |
+|---|---|---|
+| **P2-1** 两个空测试（`pass`） | 用 `tests.helpers.catalog_builder` 的真实编码器替换：`test_single_entry` 断言解析结果字段；`test_decrypt_and_decompress` 断言 magic 与往返；新增 `test_wrong_seed_is_rejected` | `test_catalog.py` 3 个真测试 |
+| **P2-1b**（修复 P2-1 时发现）**`decode_catalog` 漏捕 `RuntimeError`** | 错误密钥时 `lz4.frame` 抛 `RuntimeError`，原代码只接 `ValueError`，导致异常绕过 `CatalogFormatError` 契约。改为 `except (ValueError, RuntimeError)` | `test_wrong_seed_is_rejected`（变异 → 1 failed） |
+| **P2-2** 异常一律压平成退出码 5 | `run_sync` 增加 `UnsupportedResourceType` / `CatalogError` / `OSError` 三条分支，消息语义化（退出码不变，仍为 5） | `test_cli.py::TestSyncErrorClassification`（4 用例，变异 → 2 failed） |
+| **P2-3** `fetch_profile_bytes` 零测试 | 补 6 个用例：正常返回、SHA-256 钉扎通过/不匹配、超 1 MiB、HTTP 错误包装、跟随重定向 | `test_profiles_path.py::TestFetchProfileBytes`（变异 → 各 1 failed） |
+| **P2-3b**（第 12 节遗留）`test_download_fails_when_write_fails` 零断言 | 改为注入 `Path.open` 抛 `ENOSPC`，断言抛出 `OSError` 且暂存文件被清理 | 该用例现在有 3 个断言 |
+| **P2-3c**（同上发现）`download()` 的 `Raises:` 未声明 `OSError` | docstring 补上：写失败以 `OSError` 原样抛出，保留 `errno` | 文档同步 |
+
+### 14.3 变异矩阵（修复后复核）
+
+| 变异点 | 结果 |
+|---|---|
+| `_verify_raw_md5` 的 `x-goog-hash` 拒绝 → `if False` | **2 failed** ✅（原为 0） |
+| `_prepare_resume` 的符号链接检查 → 删除 | 1 failed ✅ |
+| `_refuse_symlink` 本体 → 空操作 | 1 failed ✅ |
+| `_refuse_symlink` 调用点 → 删除 | 0 failed ⚠️（见 14.4） |
+| `decode_catalog` 只捕 `ValueError` | 1 failed ✅ |
+| `run_sync` 移除三条分类 | 2 failed ✅ |
+| `fetch_profile_bytes` 移除 1 MiB 上限 | 1 failed ✅ |
+| `fetch_profile_bytes` 移除 SHA-256 校验 | 1 failed ✅ |
+
+### 14.4 一项如实说明：`_refuse_symlink` 的调用点无法独立证伪
+
+符号链接防护现在是**三重冗余**：
+
+1. `_prepare_resume()` 的 `is_symlink()` 检查
+2. `_refuse_symlink()`（`download()` 开头）
+3. `if self.force or not self.resume: _discard_parts(...)`（`resume=False` / `--force` 时）
+
+因此删掉第 2 项时，第 1、3 项仍会清除链接，测试保持全绿。这在**行为上不是缺陷**
+（任一层生效即安全），但意味着"调用点被误删"这个变异无法被测试捕获。
+
+**可选改进**（未实施，属设计取舍）：把三重合并为单一入口，例如只在
+`download()` 开头调用一次 `_refuse_symlink()`，并移除另外两处的符号链接判断，
+这样任一处回归都会被捕获。代价是 `_prepare_resume` 在 `resume=False` 时
+不再自动清理——需要确认没有其他调用方依赖该副作用。
+
+### 14.5 判定
+
+| 维度 | 结论 |
+|---|---|
+| P1 全部闭环 | ✅ 可合并 |
+| P2 全部闭环 | ✅ |
+| 门禁 | 全绿，覆盖率 +0.94pp |
+| 是否需再开一轮 | **不需要**。直接推送看 CI 首跑 |
+
+**下次触发条件**不变（见 12.6 / 13.6）。新增一条：
+**合并 `_refuse_symlink` 三重防护为单一入口的提交**，届时需重跑符号链接变异矩阵。
+
+---
+
+## 15. 第 12 节 CI 问题修复与推送前核查
+
+### 15.1 两项 CI 缺陷已修复
+
+| ID | 原问题 | 修复 | 验证 |
+|---|---|---|---|
+| **12-P1-1** | `.python-version` 写死 `3.11`，`uv sync` 忽略矩阵 → 12 个 job 全跑 3.11 | `uv sync --frozen --python ${{ matrix.python }}`，并新增一步断言实际解释器等于矩阵值 | 实测 `--python 3.11/3.12/3.13` 各自解析到对应版本；不带 `--python` 时仍会选 3.11（旧行为复现） |
+| **12-P1-2** | `uv sync --frozen` 在 lock 与 pyproject 不一致时返回 **0**，一致性检查形同虚设 | 两个 job 均新增 `uv lock --check` 步骤 | 注入假依赖后：`uv lock --check` → **EXIT=1**；`uv sync --frozen` → **EXIT=0**（确认原缺陷） |
+
+新增的可执行断言（防止复发）：
+
+```yaml
+- name: Verify the interpreter matches the matrix
+  shell: bash
+  run: |
+    actual=$(uv run --no-sync python -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')")
+    echo "expected ${{ matrix.python }}, got $actual"
+    [ "$actual" = "${{ matrix.python }}" ]
+```
+
+### 15.2 静态结构测试（新增 `tests/test_ci_config.py`，15 个用例）
+
+| 断言 | 防止的回归 |
+|---|---|
+| 每条 `uv sync` 命令必须含 `--python` | 矩阵被 `.python-version` 劫持 |
+| `uv sync --frozen --python ${{ matrix.python }}` 逐字存在 | 写成字面量而非矩阵变量 |
+| 存在 `sys.version_info` 断言步骤 | 版本降级静默通过 |
+| 存在 `uv lock --check` | lock 陈旧不被发现 |
+| classifier 声明的每个 3.x 都在矩阵中 | "声称支持但从不测试" |
+| `requires-python` 下界 == 矩阵最小值 | 声明与实测脱节 |
+| `.python-version` ≥ `requires-python` 下界 | pin 到不支持的版本 |
+| 门禁命令逐条出现（ruff/format/mypy/pytest/覆盖率阈值） | workflow 解析成功但没跑门禁 |
+| `no-network-guard` job + `--disable-socket` 存在 | 网络隔离被移除 |
+| YAML 无制表符 | 缩进错误 |
+
+**变异验证**：还原成旧写法 → 2 failed；删除 `uv lock --check` → 1 failed。**第 12 节的两个缺陷现在可被 CI 自身捕获。**
+
+### 15.3 推送条件核查（5/5）
+
+| 条件 | 状态 | 证据 |
+|---|---|---|
+| 第 13 节 P1-1、P1-2 已修 | ✅ | 见第 14 节；变异矩阵复核 |
+| 第 12 节 CI P1-1、P1-2 已修 | ✅ | 见 15.1 |
+| 本地 `uv sync --python 3.14` 走 3.14 | ✅ | 见下 |
+| Windows 符号链接测试非跳过 | ✅ | 见下 |
+| 静态结构测试 | ✅ | `tests/test_ci_config.py`，15 用例 |
+
+**`uv sync --python 3.14` 输出**：
+
+```
+$ uv sync --frozen --python 3.14
+$ .venv/Scripts/python.exe -c "import sys; print(sys.version.split()[0])"
+3.14.10
+
+# 3.14 全套门禁
+ruff   : ok
+format : ok
+mypy   : ok  (67 files)
+pytest : 1072 passed, 覆盖率 89.31%
+```
+
+**Windows 符号链接测试（3.14）**：
+
+```
+$ pytest tests/ -k symlink -v
+test_read_symlink_returns_none                     PASSED
+test_planted_raw_symlink_is_not_followed           PASSED
+test_planted_tmp_symlink_is_not_followed           PASSED
+test_both_links_planted                            PASSED
+test_symlinked_artifacts_are_not_resumed           PASSED
+test_symlink_refused_when_metadata_is_missing      PASSED
+test_symlink_refused_when_force                    PASSED
+test_release_guard_is_idempotent_and_safe          PASSED
+# 8 passed, 0 skipped
+```
+
+本机以管理员身份运行（`IsUserAnAdmin: True`），`windows-latest` runner 同样如此，因此这些用例在 CI 上会真正执行。另外顺带修了一个隐患：`test_read_symlink_returns_none` 原先把 `pytest.skip` 包在**整个测试体**外，`_read_catalog_cache` 内部抛 `OSError` 会被误判成"平台不支持"而静默跳过；现在只有 `symlink_to` 失败才跳过。
+
+### 15.4 门禁最终状态
+
+```
+ruff check src tests          ✅ All checks passed
+ruff format --check           ✅ 67 files already formatted
+mypy                          ✅ 0 errors / 67 files
+pytest --cov --cov-fail-under=85  ✅ 1072 passed, 89.31%
+```
+
+### 15.5 首跑预期
+
+- 这是真实矩阵**第一次**覆盖 3.12 / 3.13 / 3.14 × Windows/macOS。此前 12 个 job 全是 3.11，除 `.python-version` 缺陷外还从未验证过新版本。
+- 本机已在 **3.11 / 3.12 / 3.13 / 3.14 四个解释器**上分别跑通全套门禁（1072 passed 每个版本），因此首跑**预期全绿**。
+- 若出现红：**属于新增信息，不是回退**。最可能的暴露点是平台差异（macOS 的 `S_ISREG`/`symlink` 语义、Linux 的 `chmod` 权限、`os.replace` 跨设备），而非 Python 版本差异。
+- 第 14 节新增的 23 个测试 + 本节 15 个结构测试，均已在本机四版本验证。
+
+### 15.6 可以推送
+
+推送后只需观察首跑结果；**无需再开一轮审查**。
