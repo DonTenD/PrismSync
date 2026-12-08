@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.11", "3.12", "3.13", "3.14"]
+        python: ["3.12"]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,16 +22,14 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: uv lock --check
       - run: uv sync --frozen --python ${{ matrix.python }}
-      - run: uv run ruff check src tests
-      - run: uv run ruff format --check src tests
-      - run: uv run mypy
       - name: Tests with coverage
+        shell: bash
         run: |
           set -o pipefail
-          uv run pytest --cov=src/prism_sync --cov-report=term-missing --cov-report=xml --cov-fail-under=85 2>&1 | tail -60
-      - name: Upload coverage
-        if: matrix.python == '3.12'
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-xml
-          path: coverage.xml
+          uv run pytest --cov=src/prism_sync --cov-report=term-missing --cov-fail-under=85 > /tmp/out.txt 2>&1 || true
+          grep -E "^(FAILED|ERROR)" /tmp/out.txt | head -20 | while IFS= read -r line; do
+            echo "::error title=FAILED::$line"
+          done
+          echo "=== short summary ==="
+          tail -25 /tmp/out.txt
+          exit 1
