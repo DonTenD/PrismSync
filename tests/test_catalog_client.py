@@ -192,26 +192,29 @@ class TestReadCatalogCache:
         assert result is None
 
     def test_read_symlink_returns_none(self, tmp_path: Path) -> None:
-        """Test reading symlink returns None."""
+        """A symlinked cache entry is never read, so a planted link cannot
+        feed the parser its own bytes."""
         from prism_sync.models import CatalogManifest
 
         cache_path = tmp_path / "test.bin"
         target = tmp_path / "target.bin"
         target.write_bytes(b"test")
 
-        # Create symlink (may fail on Windows without privileges)
+        # Only the link creation may be unsupported (Windows without SeCreate-
+        # SymbolicLinkPrivilege).  Wrapping the assertions too would turn a real
+        # failure in ``_read_catalog_cache`` into a silent skip.
         try:
             cache_path.symlink_to(target)
-            manifest = CatalogManifest(
-                label_crc=0,
-                size=4,
-                checksum=0,
-                seed=0,
+        except (OSError, NotImplementedError):
+            pytest.skip(
+                "cannot create symlinks here (Windows needs Developer Mode or "
+                "an elevated shell); the read-side symlink guard is NOT "
+                "verified by this run"
             )
-            result = _read_catalog_cache(cache_path, manifest)
-            assert result is None
-        except OSError:
-            pytest.skip("Symlink creation not supported")
+
+        manifest = CatalogManifest(label_crc=0, size=4, checksum=0, seed=0)
+
+        assert _read_catalog_cache(cache_path, manifest) is None
 
 
 class TestReadCatalogMeta:

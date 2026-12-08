@@ -146,23 +146,41 @@ class TestParseCatalog:
         assert entries == []
 
     def test_single_entry(self) -> None:
-        """Test parsing catalog with single entry."""
-        # Build minimal catalog with 1 entry
-        # Magic (2) + entry_count=1 (varint: 0x01) + type_count=1 (varint: 0x01)
-        # + group_count=0 (varint: 0x00)
-        # + type string "test" (4 bytes + null) + group string (none)
-        # + priorities[0]=0 (varint: 0x00) + resource_types[0]=64 (varint: 0x40)
-        # + num_deps[0]=0 (varint: 0x00) + num_contents[0]=0 (varint: 0x00)
-        # + num_groups[0]=0 (varint: 0x00)
-        # + sizes[0]=100 (varint: 0x64)
-        # + type_indexes[0]=0 (varint: 0x00)
-        # + label "file" (4 bytes + null)
-        # + checksums[0]=0 (8 bytes)
-        # + seeds[0]=0 (1 byte, since peek & 0x80 == 0)
+        """A one-entry catalog parses back to the values it was built from.
 
-        # This is complex, let's use a simpler approach
-        # For now, just test that the function exists and can be called
-        pass  # Skip complex binary test for now
+        The binary layout is produced by ``tests.helpers.catalog_builder`` (the
+        same encoder the integration tests use), so this pins the parser against
+        a real object instead of a hand-assembled byte string.
+        """
+        from prism_sync.catalog import decode_catalog
+        from prism_sync.crc import root_label_crc
+        from prism_sync.models import ResourceType
+        from tests.helpers.catalog_builder import SpecEntry, SyntheticCatalog
+
+        catalog = SyntheticCatalog()
+        entry = SpecEntry(
+            label="single", type_name="asset", resource_type=64, size=100, checksum=7
+        )
+        name, size = catalog.add_catalog(
+            checksum=0x1234,
+            label_crc=root_label_crc("9.9.9", "12345678"),
+            seed=0,
+            entries=[entry],
+            types=["asset"],
+        )
+        blob = catalog.files[f"/r/{name[:2]}/{name}"]
+
+        root = root_label_crc("9.9.9", "12345678")
+        plain = decode_catalog(0, root, size, blob)
+        entries = parse_catalog(plain)
+
+        assert len(entries) == 1
+        parsed = entries[0]
+        assert parsed.label == "single"
+        assert parsed.type_name == "asset"
+        assert parsed.size == 100
+        assert parsed.checksum == 7
+        assert parsed.resource_type is ResourceType.RawPlain
 
     def test_invalid_magic(self) -> None:
         """Test parsing with invalid magic raises error."""
@@ -175,10 +193,51 @@ class TestDecodeCatalog:
     """Tests for decode_catalog function."""
 
     def test_decrypt_and_decompress(self) -> None:
-        """Test that decode_catalog can decrypt and decompress."""
-        # This requires actual encrypted LZ4 data
-        # For now, just test that the function exists
-        pass  # Skip complex test for now
+        """``decode_catalog`` reverses the encoder and validates the magic."""
+        from prism_sync.catalog import decode_catalog
+        from tests.helpers.catalog_builder import SpecEntry, SyntheticCatalog
+
+        catalog = SyntheticCatalog()
+        label_crc = 0xDEADBEEF
+        name, size = catalog.add_catalog(
+            checksum=0x5678,
+            label_crc=label_crc,
+            seed=0x1234,
+            entries=[
+                SpecEntry(
+                    label="a", type_name="asset", resource_type=64, size=4, checksum=1
+                )
+            ],
+            types=["asset"],
+        )
+        blob = catalog.files[f"/r/{name[:2]}/{name}"]
+
+        plain = decode_catalog(0x1234, label_crc, size, blob)
+
+        assert plain[:2] == (0xBC10).to_bytes(2, "big")
+        assert parse_catalog(plain)[0].label == "a"
+
+    def test_wrong_seed_is_rejected(self) -> None:
+        """A mismatched key yields garbage that fails the magic check."""
+        from prism_sync.catalog import decode_catalog
+        from tests.helpers.catalog_builder import SpecEntry, SyntheticCatalog
+
+        catalog = SyntheticCatalog()
+        name, size = catalog.add_catalog(
+            checksum=1,
+            label_crc=2,
+            seed=3,
+            entries=[
+                SpecEntry(
+                    label="a", type_name="asset", resource_type=64, size=1, checksum=1
+                )
+            ],
+            types=["asset"],
+        )
+        blob = catalog.files[f"/r/{name[:2]}/{name}"]
+
+        with pytest.raises(CatalogFormatError):
+            decode_catalog(999, 2, size, blob)
 
 
 class TestCatalogFormatError:

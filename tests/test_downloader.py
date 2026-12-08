@@ -1637,3 +1637,114 @@ class TestSymlinkRefusal:
         assert regular.read_bytes() == b"keep", "regular files must be untouched"
 
         AssetDownloader._refuse_symlink(out_dir / "missing.part.raw")  # no raise
+
+
+# --------------------------------------------------------------------------
+# x-goog-hash MD5 rejection
+# --------------------------------------------------------------------------
+
+
+class TestGoogHashMd5Rejection:
+    """The ``x-goog-hash: md5=`` branch must reject a mismatch.
+
+    This is the branch the real CDN exercises: Google Cloud Storage returns
+    ``x-goog-hash`` for every object (measured: 194,507/194,507 in a full sync),
+    so the ETag-only tests elsewhere never reach this code.
+    """
+
+    @staticmethod
+    def _b64(digest: bytes) -> str:
+        return base64.b64encode(digest).decode("ascii")
+
+    def test_mismatch_is_rejected(self, tmp_path: Path) -> None:
+        """A wrong ``x-goog-hash`` md5 aborts the download."""
+        body = b"payload"
+        wrong = self._b64(hashlib.md5(b"other", usedforsecurity=False).digest())
+        asset = make_asset(tmp_path, make_entry(len(body)))
+        raw_part, meta_part, _tmp = part_paths(asset)
+        client = FakeHttpClient(
+            [
+                FakeResponse(200, body, {"x-goog-hash": f"md5={wrong}"})
+                for _ in range(4)
+            ],
+            retries=3,
+        )
+
+        with pytest.raises(DownloadError) as excinfo:
+            AssetDownloader(client).download(asset)  # type: ignore[arg-type]
+
+        assert isinstance(excinfo.value.__cause__, Md5MismatchError)
+        assert not Path(asset.output_path).exists()
+        assert not raw_part.exists()
+        assert not meta_part.exists()
+
+    def test_mismatch_wins_over_matching_etag(self, tmp_path: Path) -> None:
+        """``x-goog-hash`` takes precedence, so a correct ETag cannot mask it."""
+        body = b"payload"
+        good_etag = hashlib.md5(body, usedforsecurity=False).hexdigest()
+        wrong = self._b64(hashlib.md5(b"other", usedforsecurity=False).digest())
+        asset = make_asset(tmp_path, make_entry(len(body)))
+        client = FakeHttpClient(
+            [
+                FakeResponse(
+                    200, body, {"x-goog-hash": f"md5={wrong}", "etag": f'"{good_etag}"'}
+                )
+                for _ in range(4)
+            ],
+            retries=3,
+        )
+
+        with pytest.raises(DownloadError) as excinfo:
+            AssetDownloader(client).download(asset)  # type: ignore[arg-type]
+
+        assert isinstance(excinfo.value.__cause__, Md5MismatchError)
+        assert not Path(asset.output_path).exists()
+
+    def test_match_is_accepted(self, tmp_path: Path) -> None:
+        """The matching case still succeeds (guards against over-rejection)."""
+        body = b"payload"
+        good = self._b64(hashlib.md5(body, usedforsecurity=False).digest())
+        asset = make_asset(tmp_path, make_entry(len(body)))
+        client = FakeHttpClient(
+            [FakeResponse(200, body, {"x-goog-hash": f"md5={good}"})]
+        )
+
+        result = AssetDownloader(client).download(asset)  # type: ignore[arg-type]
+
+        assert result.raw_md5 == hashlib.md5(body, usedforsecurity=False).hexdigest()
+        assert Path(asset.output_path).read_bytes() == body
+
+    def test_crc32c_only_header_does_not_claim_md5(self, tmp_path: Path) -> None:
+        """A header without ``md5=`` must fall back to the ETag, not to silence."""
+        body = b"payload"
+        asset = make_asset(tmp_path, make_entry(len(body)))
+        client = FakeHttpClient(
+            [
+                FakeResponse(
+                    200,
+                    body,
+                    {"x-goog-hash": "crc32c=AAAAAA==", "etag": '"not-an-md5"'},
+                )
+            ]
+        )
+
+        result = AssetDownloader(client).download(asset)  # type: ignore[arg-type]
+
+        # No MD5 to compare against, so the MD5 is computed but not checked;
+        # the recorded value is still the real digest.
+        assert result.raw_md5 == hashlib.md5(body, usedforsecurity=False).hexdigest()
+
+    def test_invalid_base64_md5_is_rejected(self, tmp_path: Path) -> None:
+        """A malformed ``md5=`` value is an error, not a skipped check."""
+        body = b"payload"
+        asset = make_asset(tmp_path, make_entry(len(body)))
+        client = FakeHttpClient(
+            [FakeResponse(200, body, {"x-goog-hash": "md5=not!valid!base64"})],
+            retries=0,
+        )
+
+        with pytest.raises(DownloadError) as excinfo:
+            AssetDownloader(client).download(asset)  # type: ignore[arg-type]
+
+        assert isinstance(excinfo.value.__cause__, Md5MismatchError)
+        assert "invalid x-goog-hash md5" in str(excinfo.value.__cause__)

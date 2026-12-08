@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -114,3 +115,103 @@ class TestVersionHashHint:
         """The hint must not point at the pre-rename ``prism-auto`` CLI."""
         assert "prism-sync" in VERSION_HASH_HINT
         assert "prism-auto" not in VERSION_HASH_HINT
+
+
+class TestFetchProfileBytes:
+    """``fetch_profile_bytes`` pulls a profile document over HTTP.
+
+    It is a public entry point that parses untrusted bytes, so each guard gets
+    a test: size limit, SHA-256 pinning, and transport failures.
+    """
+
+    @staticmethod
+    def _mock(monkeypatch: pytest.MonkeyPatch, handler: Any) -> None:
+        import httpx
+
+        real_client = httpx.Client
+
+        def patched(*args: Any, **kwargs: Any) -> httpx.Client:
+            kwargs["transport"] = httpx.MockTransport(handler)
+            return real_client(*args, **kwargs)
+
+        monkeypatch.setattr("httpx.Client", patched)
+
+    def test_returns_the_document(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import httpx
+
+        from prism_sync.version import fetch_profile_bytes
+
+        payload = b'{"gameVersion":"1.0","versionHash":"abc"}'
+        self._mock(monkeypatch, lambda request: httpx.Response(200, content=payload))
+
+        assert fetch_profile_bytes("https://example.test/p.json") == payload
+
+    def test_sha256_pin_is_enforced(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import hashlib
+
+        import httpx
+
+        from prism_sync.version import fetch_profile_bytes
+
+        payload = b'{"ok":true}'
+        good = hashlib.sha256(payload).hexdigest()
+        self._mock(monkeypatch, lambda request: httpx.Response(200, content=payload))
+
+        assert (
+            fetch_profile_bytes("https://example.test/p.json", sha256=good) == payload
+        )
+
+    def test_sha256_mismatch_is_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import httpx
+
+        from prism_sync.version import VersionError, fetch_profile_bytes
+
+        self._mock(monkeypatch, lambda request: httpx.Response(200, content=b"{}"))
+
+        with pytest.raises(VersionError, match="SHA-256 mismatch"):
+            fetch_profile_bytes("https://example.test/p.json", sha256="0" * 64)
+
+    def test_oversized_document_is_rejected(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import httpx
+
+        from prism_sync.version import (
+            MAX_PROFILE_BYTES,
+            VersionError,
+            fetch_profile_bytes,
+        )
+
+        big = b"x" * (MAX_PROFILE_BYTES + 10)
+        self._mock(monkeypatch, lambda request: httpx.Response(200, content=big))
+
+        with pytest.raises(VersionError, match="too large"):
+            fetch_profile_bytes("https://example.test/p.json")
+
+    def test_http_error_is_wrapped(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import httpx
+
+        from prism_sync.version import VersionError, fetch_profile_bytes
+
+        self._mock(monkeypatch, lambda request: httpx.Response(500))
+
+        with pytest.raises(VersionError, match="cannot fetch profile URL"):
+            fetch_profile_bytes("https://example.test/p.json")
+
+    def test_redirect_is_followed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import httpx
+
+        from prism_sync.version import fetch_profile_bytes
+
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(str(request.url))
+            if len(seen) == 1:
+                return httpx.Response(302, headers={"location": "https://cdn.test/p"})
+            return httpx.Response(200, content=b"{}")
+
+        self._mock(monkeypatch, handler)
+
+        assert fetch_profile_bytes("https://example.test/p.json") == b"{}"
+        assert len(seen) == 2
