@@ -1,0 +1,36 @@
+name: Diagnose
+
+on:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --frozen --python 3.12
+      - name: Collect-only (catches import errors)
+        run: uv run pytest --collect-only -q 2>&1 | tail -40
+      - name: Run and list failures
+        if: always()
+        run: |
+          uv run pytest -q -p no:cacheprovider --tb=short 2>&1 | tail -80
+      - name: Platform probe
+        if: always()
+        run: |
+          uv run python - <<'PY'
+          import platform, sys, os
+          print("python", sys.version)
+          print("platform", platform.platform())
+          import tempfile, pathlib
+          d = pathlib.Path(tempfile.mkdtemp())
+          (d/"t").write_bytes(b"x")
+          try:
+              (d/"l").symlink_to(d/"t")
+              print("symlink: OK")
+          except OSError as e:
+              print("symlink: FAILED", e)
+          PY
