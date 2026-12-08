@@ -57,6 +57,7 @@ __all__ = [
 from .catalog_client import discover_catalog_tree
 from .catalog_stats import build_type_stats
 from .downloader import AssetDownloader
+from .errors import CatalogError
 from .hosttools import (
     ExtractorInconclusive,
     ExtractorUnavailable,
@@ -64,7 +65,12 @@ from .hosttools import (
 )
 from .http_client import HttpClient
 from .manifest import decode_full_version
-from .models import MAX_JOBS, SyncOutcome, VersionProfile
+from .models import (
+    MAX_JOBS,
+    SyncOutcome,
+    UnsupportedResourceType,
+    VersionProfile,
+)
 from .plan import build_sync_plan
 from .selection import Selection, parse_size, parse_types
 from .state import SyncStateStore
@@ -1783,6 +1789,22 @@ def run_sync(
     except KeyboardInterrupt:
         console.error("interrupted; partial downloads were kept for resuming")
         return EXIT_INTERRUPTED
+    except UnsupportedResourceType as exc:
+        # The catalog uses a numeric type this build does not know.  Upgrading
+        # (or retrying) cannot help; the message has to say so.
+        console.error(
+            f"the catalog uses an unsupported resource type ({exc.value}); "
+            "this build cannot download it"
+        )
+        return EXIT_SYNC
+    except CatalogError as exc:
+        console.error(f"the resource catalog is unusable: {exc}")
+        return EXIT_SYNC
+    except OSError as exc:
+        # Disk full, permissions, read-only volume: a different fix than a
+        # network or protocol problem, so name it.
+        console.error(f"cannot write to the output directory: {exc}")
+        return EXIT_SYNC
     except Exception as exc:
         console.error(f"synchronization failed: {exc}")
         return EXIT_SYNC

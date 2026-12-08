@@ -736,6 +736,9 @@ class AssetDownloader:
             DownloadCancelled: the caller set ``stop_event``; partial files are
                 kept so the next run can resume.
             UnsupportedResourceType: the catalog uses an unknown type.
+            OSError: the output directory cannot be written (disk full,
+                permissions).  Raised unwrapped so the caller keeps ``errno``;
+                staging files are cleaned up first.
         """
         output = Path(asset.output_path)
         if not self.force and output.exists():

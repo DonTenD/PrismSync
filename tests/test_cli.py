@@ -1851,3 +1851,74 @@ class TestMissingGameVersion:
 
         assert code == 0
         assert "no --game-version given" not in capsys.readouterr().err
+
+
+class TestSyncErrorClassification:
+    """``run_sync`` must name the failure, not flatten everything to exit 5.
+
+    The exit code stays 5 for all of these, but the message tells the user
+    whether to upgrade, fix permissions or retry.
+    """
+
+    @staticmethod
+    def _run(monkeypatch: pytest.MonkeyPatch, raises: BaseException) -> str:
+        import io
+
+        import prism_sync.cli as cli
+
+        def boom(*args: object, **kwargs: object) -> object:
+            raise raises
+
+        monkeypatch.setattr(cli, "resolve_remote_version", lambda *a, **k: "1@AAAA")
+        monkeypatch.setattr(cli, "sync_if_needed", boom)
+        monkeypatch.setattr(cli, "_Noop", None, raising=False)
+
+        class _Client:
+            def __init__(self, **kwargs: object) -> None: ...
+
+            def __enter__(self) -> _Client:
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                return None
+
+        monkeypatch.setattr(cli, "HttpClient", _Client)
+        stream = io.StringIO()
+        console = cli.Console(stream=stream)
+        code = cli.run_sync("/tmp/out", VersionProfile("1.0", "a" * 40), console)
+        return f"{code}|{stream.getvalue()}"
+
+    def test_unsupported_resource_type_is_named(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from prism_sync.models import UnsupportedResourceType
+
+        out = self._run(monkeypatch, UnsupportedResourceType(77))
+
+        assert out.startswith("5|")
+        assert "unsupported resource type" in out
+        assert "77" in out
+
+    def test_catalog_error_is_named(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from prism_sync.errors import CatalogTreeError
+
+        out = self._run(monkeypatch, CatalogTreeError("duplicate label"))
+
+        assert out.startswith("5|")
+        assert "catalog is unusable" in out
+        assert "duplicate label" in out
+
+    def test_os_error_is_named(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        out = self._run(monkeypatch, OSError("No space left on device"))
+
+        assert out.startswith("5|")
+        assert "output directory" in out
+        assert "No space left" in out
+
+    def test_unknown_error_keeps_the_generic_message(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        out = self._run(monkeypatch, RuntimeError("weird"))
+
+        assert out.startswith("5|")
+        assert "synchronization failed" in out
