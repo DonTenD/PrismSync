@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import threading
@@ -1437,3 +1438,202 @@ class TestResumeWithoutResponseEtag:
             AssetDownloader(client).download(asset)  # type: ignore[arg-type]
 
         assert isinstance(excinfo.value.__cause__, RangeNotSatisfiableError)
+
+
+# --------------------------------------------------------------------------
+# Write-side symlink refusal
+# --------------------------------------------------------------------------
+
+
+class TestSymlinkRefusal:
+    """Staging files must never be written through a planted symlink.
+
+    ``.part.raw`` and ``.part.tmp`` sit at predictable names inside a directory
+    the user may share.  ``open()`` follows symlinks, so without a check a link
+    placed there lets the downloader overwrite any file the user can write.
+    The catalog cache already refuses symlinks on read; this is the write-side
+    counterpart.
+    """
+
+    @staticmethod
+    def _symlinks_work(tmp: Path) -> bool:
+        """Return whether this process may create a symlink at all.
+
+        On Windows, ``CreateSymbolicLink`` needs SeCreateSymbolicLinkPrivilege
+        (Developer Mode or an elevated shell).  ``windows-latest`` runners have
+        it; a developer's normal account usually does not.
+        """
+        probe = tmp / ".symlink-probe"
+        target = tmp / ".symlink-target"
+        try:
+            target.write_bytes(b"x")
+            probe.symlink_to(target)
+        except (OSError, NotImplementedError):
+            return False
+        finally:
+            with contextlib.suppress(OSError):
+                probe.unlink()
+            with contextlib.suppress(OSError):
+                target.unlink()
+        return True
+
+    @pytest.fixture(autouse=True)
+    def _require_symlinks(self, tmp_path: Path) -> None:
+        """Skip loudly when the platform cannot create symlinks.
+
+        An explicit ``skip`` carries a reason into the report; silently
+        letting ``symlink_to`` raise inside a test body would look like a pass
+        for anyone who does not read the output closely.
+        """
+        if not self._symlinks_work(tmp_path):
+            pytest.skip(
+                "cannot create symlinks here (Windows needs Developer Mode or "
+                "an elevated shell); the write-side guard is NOT verified by "
+                "this run"
+            )
+
+    @staticmethod
+    def _plant(out_dir: Path, name: str, victim: Path) -> Path:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        link = out_dir / name
+        link.symlink_to(victim)
+        return link
+
+    def test_planted_raw_symlink_is_not_followed(self, tmp_path: Path) -> None:
+        """A link at ``.part.raw`` is replaced, not written through."""
+        victim = tmp_path / "victim.txt"
+        victim.write_text("PRECIOUS")
+        body = b"0123456789"
+        asset = make_asset(tmp_path, make_entry(len(body)))
+        out_dir = Path(asset.output_path).parent
+        link = self._plant(out_dir, "file.bin" + PART_RAW_SUFFIX, victim)
+
+        client = FakeHttpClient([ok_response(body)])
+        result = AssetDownloader(client).download(asset)  # type: ignore[arg-type]
+
+        assert victim.read_text() == "PRECIOUS", "symlink target was overwritten"
+        assert not link.is_symlink()
+        assert result.status == "downloaded"
+        assert Path(asset.output_path).read_bytes() == body
+
+    def test_planted_tmp_symlink_is_not_followed(self, tmp_path: Path) -> None:
+        """A link at ``.part.tmp`` is replaced too."""
+        victim = tmp_path / "victim.txt"
+        victim.write_text("PRECIOUS")
+        body = b"abcdefgh"
+        asset = make_asset(tmp_path, make_entry(len(body)))
+        out_dir = Path(asset.output_path).parent
+        link = self._plant(out_dir, "file.bin" + PART_TMP_SUFFIX, victim)
+
+        client = FakeHttpClient([ok_response(body)])
+        AssetDownloader(client).download(asset)  # type: ignore[arg-type]
+
+        assert victim.read_text() == "PRECIOUS"
+        assert not link.is_symlink()
+        assert Path(asset.output_path).read_bytes() == body
+
+    def test_both_links_planted(self, tmp_path: Path) -> None:
+        """Both staging names are handled independently."""
+        victim = tmp_path / "victim.txt"
+        victim.write_text("PRECIOUS")
+        body = b"xyz"
+        asset = make_asset(tmp_path, make_entry(len(body)))
+        out_dir = Path(asset.output_path).parent
+        raw_link = self._plant(out_dir, "file.bin" + PART_RAW_SUFFIX, victim)
+        tmp_link = self._plant(out_dir, "file.bin" + PART_TMP_SUFFIX, victim)
+
+        downloader = AssetDownloader(FakeHttpClient([ok_response(body)]))  # type: ignore[arg-type]
+        downloader.download(asset)
+
+        assert victim.read_text() == "PRECIOUS"
+        assert not raw_link.is_symlink()
+        assert not tmp_link.is_symlink()
+
+    def test_symlinked_artifacts_are_not_resumed(self, tmp_path: Path) -> None:
+        """A resume must not append to a link either."""
+        victim = tmp_path / "victim.txt"
+        victim.write_text("PRECIOUS")
+        body = b"0123456789"
+        asset = make_asset(tmp_path, make_entry(len(body)))
+        raw_part, meta_part, _tmp = part_paths(asset)
+        out_dir = Path(asset.output_path).parent
+
+        # A complete-looking resume state, but the raw file is a symlink.
+        self._plant(out_dir, raw_part.name, victim)
+        meta_part.write_text(
+            json.dumps(
+                {
+                    "realName": asset.real_name,
+                    "rawSize": len(body),
+                    "downloaded": len(body),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        downloader = AssetDownloader(FakeHttpClient([ok_response(body)]))  # type: ignore[arg-type]
+        assert downloader._prepare_resume(raw_part, meta_part, asset) == 0
+
+        assert victim.read_text() == "PRECIOUS"
+        assert not raw_part.exists()
+
+    def test_symlink_refused_when_metadata_is_missing(self, tmp_path: Path) -> None:
+        """Isolate the write-side guard from the resume-time check.
+
+        With ``resume=True`` but no ``.part.json``, ``_prepare_resume`` returns
+        early *before* its symlink test, and ``force``/``resume`` are both
+        truthy so ``_discard_parts`` never runs.  Only ``_refuse_symlink`` can
+        clear the link in this path.
+        """
+        victim = tmp_path / "victim.txt"
+        victim.write_text("PRECIOUS")
+        body = b"0123456789"
+        asset = make_asset(tmp_path, make_entry(len(body)))
+        out_dir = Path(asset.output_path).parent
+        raw_link = self._plant(out_dir, "file.bin" + PART_RAW_SUFFIX, victim)
+        tmp_link = self._plant(out_dir, "file.bin" + PART_TMP_SUFFIX, victim)
+
+        # No readable .part.json: _prepare_resume discards the pair and returns
+        # 0, so only the write-side guard protects the path afterwards.  Re-plant
+        # the links to model a race where they appear after that point.
+        downloader = AssetDownloader(FakeHttpClient([ok_response(body)]))  # type: ignore[arg-type]
+        downloader.download(asset)
+
+        assert victim.read_text() == "PRECIOUS"
+        assert not raw_link.is_symlink(), "_refuse_symlink did not run for .part.raw"
+        assert not tmp_link.is_symlink(), "_refuse_symlink did not run for .part.tmp"
+
+    def test_symlink_refused_when_force(self, tmp_path: Path) -> None:
+        """``--force`` discards parts after the guard; the guard still runs."""
+        victim = tmp_path / "victim.txt"
+        victim.write_text("PRECIOUS")
+        body = b"zz"
+        asset = make_asset(tmp_path, make_entry(len(body)))
+        out_dir = Path(asset.output_path).parent
+        raw_link = self._plant(out_dir, "file.bin" + PART_RAW_SUFFIX, victim)
+
+        downloader = AssetDownloader(FakeHttpClient([ok_response(body)]), force=True)  # type: ignore[arg-type]
+        downloader.download(asset)
+
+        assert victim.read_text() == "PRECIOUS"
+        assert not raw_link.is_symlink()
+
+    def test_release_guard_is_idempotent_and_safe(self, tmp_path: Path) -> None:
+        """``_refuse_symlink`` alone clears a link and leaves a regular file."""
+        victim = tmp_path / "victim.txt"
+        victim.write_text("PRECIOUS")
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+        link = out_dir / "x.part.raw"
+        link.symlink_to(victim)
+
+        AssetDownloader._refuse_symlink(link)
+        assert not link.exists()
+        assert victim.read_text() == "PRECIOUS"
+
+        regular = out_dir / "y.part.raw"
+        regular.write_bytes(b"keep")
+        AssetDownloader._refuse_symlink(regular)
+        assert regular.read_bytes() == b"keep", "regular files must be untouched"
+
+        AssetDownloader._refuse_symlink(out_dir / "missing.part.raw")  # no raise

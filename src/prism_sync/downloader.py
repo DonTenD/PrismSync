@@ -434,6 +434,26 @@ class AssetDownloader:
         for path in paths:
             cls._unlink_quietly(path)
 
+    @classmethod
+    def _refuse_symlink(cls, path: Path) -> None:
+        """Remove ``path`` when it is a symlink, before anything writes to it.
+
+        Download artifacts live at predictable names (``<name>.part.raw`` and
+        ``<name>.part.tmp``) inside a directory the user may share.  ``open()``
+        follows symlinks, so a link planted there would let this process
+        overwrite any file the user can write.  The catalog cache already
+        refuses symlinks on read; this is the write-side counterpart.
+
+        Unlinking is safe: the link itself is ours to replace, the target is
+        not touched, and a legitimate artefact is a regular file.
+
+        Args:
+            path: Artefact path that is about to be created or opened.
+        """
+        if path.is_symlink():
+            LOGGER.warning("refusing to write through a symlink: %s", path)
+            cls._unlink_quietly(path)
+
     def _prepare_resume(
         self,
         raw_part: Path,
@@ -441,6 +461,10 @@ class AssetDownloader:
         asset: CatalogAsset,
     ) -> int:
         if not self.resume:
+            return 0
+        # A symlinked artefact must never be resumed or appended to.
+        if raw_part.is_symlink() or meta_part.is_symlink():
+            self._discard_parts(raw_part, meta_part)
             return 0
         if not raw_part.is_file() or not meta_part.is_file():
             return 0
@@ -732,6 +756,11 @@ class AssetDownloader:
         raw_part = output.with_name(output.name + PART_RAW_SUFFIX)
         meta_part = output.with_name(output.name + PART_META_SUFFIX)
         tmp_part = output.with_name(output.name + PART_TMP_SUFFIX)
+
+        # The final file is replaced atomically, but the staging files are
+        # opened by name, so drop any link planted at their paths first.
+        self._refuse_symlink(raw_part)
+        self._refuse_symlink(tmp_part)
 
         if self.force or not self.resume:
             self._discard_parts(raw_part, meta_part, tmp_part)
