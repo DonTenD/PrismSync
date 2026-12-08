@@ -15,10 +15,47 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TextIO
 
+from ._console import (
+    EXIT_INTERRUPTED,
+    EXIT_NO_SELECTION,
+    EXIT_PARTIAL,
+    EXIT_PROFILE,
+    EXIT_SYNC,
+    EXIT_UPDATE_AVAILABLE,
+    EXIT_USAGE,
+    EXIT_VERSION,
+    PROG,
+    Console,
+    _is_tty,
+)
+
+#: Re-exported so ``prism_sync.cli`` stays the single import point for
+#: callers and tests that patch ``cli.EXIT_*`` or ``cli.Console``.
+__all__ = [
+    "EXIT_INTERRUPTED",
+    "EXIT_NO_SELECTION",
+    "EXIT_PARTIAL",
+    "EXIT_PROFILE",
+    "EXIT_SYNC",
+    "EXIT_UPDATE_AVAILABLE",
+    "EXIT_USAGE",
+    "EXIT_VERSION",
+    "PROG",
+    "Console",
+    "build_parser",
+    "main",
+    "run_check",
+    "run_dry_run",
+    "run_list_types",
+    "run_menu",
+    "run_profile_add",
+    "run_profile_import",
+    "run_sync",
+    "select_profile",
+]
 from .catalog_client import discover_catalog_tree
-from .catalog_stats import _build_type_stats
+from .catalog_stats import build_type_stats
 from .downloader import AssetDownloader
 from .hosttools import (
     ExtractorInconclusive,
@@ -27,7 +64,7 @@ from .hosttools import (
 )
 from .http_client import HttpClient
 from .manifest import decode_full_version
-from .models import MAX_JOBS, CatalogAsset, SyncOutcome, VersionProfile
+from .models import MAX_JOBS, SyncOutcome, VersionProfile
 from .plan import build_sync_plan
 from .selection import Selection, parse_size, parse_types
 from .state import SyncStateStore
@@ -42,144 +79,9 @@ from .version import (
     save_profiles,
 )
 
-PROG = "prism-sync"
-
-#: Command line was invalid.
-EXIT_USAGE = 2
-#: The profile document is missing, malformed or cannot be selected.
-EXIT_PROFILE = 3
-#: The remote version could not be resolved (gRPC / version decoding).
-EXIT_VERSION = 4
-#: The synchronization itself failed.
-EXIT_SYNC = 5
-#: The synchronization ran but some assets failed.
-EXIT_PARTIAL = 6
-#: The selection would synchronize everything and ``--all`` was not given.
-EXIT_NO_SELECTION = 2
-#: ``--check`` found a newer remote version.
-EXIT_UPDATE_AVAILABLE = 1
-#: The user interrupted the run.
-EXIT_INTERRUPTED = 130
-
 
 class ProfileSelectionError(Exception):
     """A profile document could not be turned into a single profile."""
-
-
-class Console:
-    """Route all CLI output, honouring the quiet/verbose/TTY settings.
-
-    Attributes:
-        quiet: Suppress progress and routine status lines.
-        verbose: Emit extra detail about each stage.
-        is_tty: Whether the destination supports carriage-return updates.
-    """
-
-    def __init__(
-        self,
-        quiet: bool = False,
-        verbose: bool = False,
-        *,
-        stream: TextIO | None = None,
-        command: str = "sync",
-    ) -> None:
-        """Create a console bound to ``stream`` (default: stderr).
-
-        Args:
-            quiet: Suppress progress and routine status lines.
-            verbose: Emit extra detail about each stage.
-            stream: Destination stream; defaults to standard error.
-            command: Subcommand label used as the message prefix.
-        """
-        self.quiet = quiet
-        self.verbose = verbose
-        self._stream = stream if stream is not None else sys.stderr
-        self._label = f"{PROG} {command}:"
-        self.is_tty = _is_tty(self._stream)
-        self._last_width = 0
-        self._last_milestone = 0
-
-    # -- plain messages ---------------------------------------------------
-
-    def status(self, message: str) -> None:
-        """Print a routine line unless ``--quiet`` was requested."""
-        if self.quiet:
-            return
-        self._end_progress_line()
-        print(f"{self._label} {message}", file=self._stream)
-
-    def debug(self, message: str) -> None:
-        """Print detail only when ``--verbose`` was requested."""
-        if not self.verbose:
-            return
-        self._end_progress_line()
-        print(f"{self._label} {message}", file=self._stream)
-
-    def warning(self, message: str) -> None:
-        """Print a warning; suppressed only under ``--quiet``."""
-        if self.quiet:
-            return
-        self._end_progress_line()
-        print(f"{self._label} warning: {message}", file=self._stream)
-
-    def error(self, message: str) -> None:
-        """Print an error; errors are never suppressed."""
-        self._end_progress_line()
-        print(f"{self._label} {message}", file=self._stream)
-
-    def result(self, message: str) -> None:
-        """Print the final outcome; suppressed only under ``--quiet``."""
-        if self.quiet:
-            self._end_progress_line()
-            return
-        self._end_progress_line()
-        print(f"{self._label} {message}", file=self._stream)
-
-    # -- progress ---------------------------------------------------------
-
-    def progress(self, asset: CatalogAsset, done: int, total: int) -> None:
-        """Report one finished asset.
-
-        On a TTY the line is overwritten in place; otherwise it is emitted in
-        coarse milestones so a redirected log does not grow one line per asset.
-        """
-        if self.quiet or total <= 0:
-            return
-
-        if self.is_tty:
-            text = f"{done}/{total} {asset.relative_path}"
-            if len(text) > 78:
-                text = text[:75] + "..."
-            padding = " " * max(0, self._last_width - len(text))
-            self._stream.write(f"\r{text}{padding}")
-            self._stream.flush()
-            self._last_width = len(text)
-            if done >= total:
-                self._end_progress_line()
-            return
-
-        milestone = done * 100 // total
-        if done >= total or milestone - self._last_milestone >= 10:
-            self._last_milestone = milestone
-            print(
-                f"{self._label} {done}/{total} ({milestone}%)",
-                file=self._stream,
-            )
-
-    def _end_progress_line(self) -> None:
-        """Finish an in-place progress line so later messages start clean."""
-        if self.is_tty and self._last_width:
-            self._stream.write("\n")
-            self._stream.flush()
-            self._last_width = 0
-
-
-def _is_tty(stream: TextIO) -> bool:
-    """Return whether ``stream`` looks like an interactive terminal."""
-    try:
-        return bool(stream.isatty())
-    except (AttributeError, ValueError):
-        return False
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -651,6 +553,31 @@ def validate_connection(options: ConnectionOptions) -> str | None:
     return None
 
 
+def _insecure_base_url_warning(options: ConnectionOptions) -> str | None:
+    """Warn when ``--base-url`` would download over plain HTTP.
+
+    The integrity of every object is still checked (stored size, ``x-goog-hash``
+    MD5, SHA-256), so a plaintext mirror cannot corrupt a file unnoticed.  It
+    can, however, observe traffic and fingerprint which resources are being
+    fetched, which is why the downgrade is never silent.
+
+    Args:
+        options: Connection settings from the command line.
+
+    Returns:
+        The warning text, or ``None`` when the URL is https or unset.
+    """
+    if options.base_url is None:
+        return None
+    if not options.base_url.lower().startswith("http://"):
+        return None
+    return (
+        f"--base-url {options.base_url!r} uses plain HTTP: transfers are not "
+        "confidential; integrity is still verified, but use https outside a "
+        "trusted local mirror"
+    )
+
+
 def _is_valid_url(value: str) -> bool:
     """Return whether ``value`` is an absolute http(s) URL with a host."""
     from urllib.parse import urlparse
@@ -745,6 +672,41 @@ def _resolve_remote(
         return None
 
 
+def _remote_or_exit(
+    profile: VersionProfile,
+    console: Console,
+    *,
+    resource_version: str | None,
+    connection: ConnectionOptions,
+) -> tuple[str, None] | tuple[None, int]:
+    """Resolve the remote version, or return the exit code that explains why not.
+
+    The read-only commands all start with the same three steps: resolve the
+    version, report the failure, and translate it into an exit code.  Sharing
+    them keeps the exit-code mapping in one place.
+
+    Args:
+        profile: Version profile used for the gRPC call.
+        console: Sink for the error message.
+        resource_version: Explicit version supplied on the command line.
+        connection: HTTP and gRPC overrides.
+
+    Returns:
+        ``(version, None)`` on success, ``(None, exit_code)`` on failure.
+    """
+    remote = _resolve_remote(
+        profile,
+        console,
+        resource_version=resource_version,
+        connection=connection,
+    )
+    if remote is None:
+        return None, EXIT_VERSION
+    if isinstance(remote, _InvalidInput):
+        return None, EXIT_USAGE
+    return remote, None
+
+
 def _read_only_conflict(args: argparse.Namespace) -> str | None:
     """Return an error message for flags a read-only command cannot honour.
 
@@ -795,16 +757,14 @@ def run_check(
         the remote version cannot be resolved or the version string is invalid.
     """
     conn = connection if connection is not None else ConnectionOptions()
-    remote = _resolve_remote(
+    remote, failure = _remote_or_exit(
         profile,
         console,
         resource_version=resource_version,
         connection=conn,
     )
     if remote is None:
-        return EXIT_VERSION
-    if isinstance(remote, _InvalidInput):
-        return EXIT_USAGE
+        return failure if failure is not None else EXIT_VERSION
 
     check = check_version(profile, output, remote, selection)
     local = check.local
@@ -850,16 +810,14 @@ def run_list_types(
     from pathlib import Path
 
     conn = connection if connection is not None else ConnectionOptions()
-    remote = _resolve_remote(
+    remote, failure = _remote_or_exit(
         profile,
         console,
         resource_version=resource_version,
         connection=conn,
     )
     if remote is None:
-        return EXIT_VERSION
-    if isinstance(remote, _InvalidInput):
-        return EXIT_USAGE
+        return failure if failure is not None else EXIT_VERSION
 
     try:
         with HttpClient(**conn.client_kwargs()) as client:  # type: ignore[arg-type]
@@ -877,7 +835,7 @@ def run_list_types(
         return _catalog_error(console, exc)
 
     active = selection if selection is not None else Selection()
-    stats = _build_type_stats(assets, active)
+    stats = build_type_stats(assets, active)
 
     console.result(f"remote resource version: {remote}")
     console.result(f"{'type':<24}{'count':>8}{'bytes':>16}{'selected':>10}")
@@ -948,7 +906,8 @@ def run_dry_run(
 ) -> int:
     """Report what a sync would add, change or remove without touching disk.
 
-    The catalog is fetched with ``writable=False`` and classified through
+    The catalog is read with ``writable=False`` (an existing cache is used and
+    never rewritten) and every asset is classified through
     :meth:`~prism_sync.downloader.AssetDownloader.classify_existing`, which only
     reads.  No asset is downloaded, no state snapshot is written and the output
     directory is never created.
@@ -959,16 +918,14 @@ def run_dry_run(
         version and ``5`` when the catalog cannot be read.
     """
     conn = connection if connection is not None else ConnectionOptions()
-    remote = _resolve_remote(
+    remote, failure = _remote_or_exit(
         profile,
         console,
         resource_version=resource_version,
         connection=conn,
     )
     if remote is None:
-        return EXIT_VERSION
-    if isinstance(remote, _InvalidInput):
-        return EXIT_USAGE
+        return failure if failure is not None else EXIT_VERSION
 
     target = Path(output)
     store = SyncStateStore(target / DEFAULT_STATE_FILE)
@@ -1943,6 +1900,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if connection_error := validate_connection(connection):
             console.error(connection_error)
             return EXIT_USAGE
+        if insecure := _insecure_base_url_warning(connection):
+            console.warning(insecure)
 
         read_only = args.check or args.list_types
         if not selection.active and not args.all and not read_only:

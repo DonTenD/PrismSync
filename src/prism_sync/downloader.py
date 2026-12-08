@@ -12,11 +12,13 @@ import base64
 import hashlib
 import json
 import logging
+import os
 import re
+import stat as stat_module
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol
@@ -310,15 +312,27 @@ class AssetDownloader:
         return None
 
     def _existing_is_valid(
-        self, path: Path, asset: CatalogAsset
+        self,
+        path: Path,
+        asset: CatalogAsset,
+        *,
+        stat: os.stat_result | None = None,
     ) -> tuple[bool, str | None]:
-        """Return ``(valid, sha256)`` for an existing final file."""
-        try:
-            stat = path.stat()
-        except OSError:
-            return False, None
-        if not path.is_file():
-            return False, None
+        """Return ``(valid, sha256)`` for an existing final file.
+
+        Args:
+            path: Candidate final file.
+            asset: Asset the file is supposed to hold.
+            stat: Result of an earlier ``path.stat()``; taken again when omitted
+                so the caller never depends on a stale size.
+        """
+        if stat is None:
+            try:
+                stat = path.stat()
+            except OSError:
+                return False, None
+            if not stat_module.S_ISREG(stat.st_mode):
+                return False, None
 
         recorded = self.previous_entries.get(asset.relative_path)
         if recorded is not None:
@@ -377,13 +391,25 @@ class AssetDownloader:
         return True, None
 
     def classify_existing(self, asset: CatalogAsset) -> str:
-        """Return ``added``, ``changed`` or ``unchanged`` without writing."""
-        output = Path(asset.output_path)
-        if not output.exists():
-            return "added"
+        """Return ``added``, ``changed`` or ``unchanged`` without writing.
+
+        Ordering matters for large catalogs: the in-memory state lookup and the
+        ``force`` flag are decided before the filesystem is touched, and a
+        single ``stat`` decides both existence and size.  ``Path.exists()``
+        followed by ``Path.is_file()`` would cost two system calls per asset,
+        which is 390k calls on a full 195k-asset catalog.
+        """
         if self.force:
             return "changed"
-        valid, _sha256 = self._existing_is_valid(output, asset)
+        output = Path(asset.output_path)
+        try:
+            stat = output.stat()
+        except OSError:
+            return "added"
+        if not stat_module.S_ISREG(stat.st_mode):
+            # A directory or special file in the way is not a cached asset.
+            return "changed"
+        valid, _sha256 = self._existing_is_valid(output, asset, stat=stat)
         return "unchanged" if valid else "changed"
 
     @staticmethod
@@ -894,33 +920,46 @@ def download_assets(
     executor = ThreadPoolExecutor(max_workers=jobs)
     futures: dict[Future[DownloadResult], int] = {}
     processed = 0
+    submitted = 0
+    # The window bounds how many futures exist at once.  The whole catalog can
+    # hold ~195k assets; keeping a future per asset would pin a task object per
+    # file for the duration of the run.  A small window keeps memory flat and
+    # still lets the pool run at full concurrency.
+    window = max(jobs * 2, 1)
     try:
-        for index, asset in enumerate(assets):
-            if stop_event.is_set():
+        while True:
+            while len(futures) < window and submitted < total:
+                if stop_event.is_set():
+                    break
+                asset = assets[submitted]
+                futures[executor.submit(downloader.download, asset)] = submitted
+                submitted += 1
+
+            if not futures:
                 break
-            futures[executor.submit(downloader.download, asset)] = index
 
-        for future in as_completed(list(futures)):
-            index = futures[future]
-            try:
-                outcome: DownloadResult | Exception = future.result()
-            except Exception as exc:
-                outcome = exc
+            done, _pending = wait(futures, return_when=FIRST_COMPLETED)
+            for future in done:
+                index = futures.pop(future)
+                try:
+                    outcome: DownloadResult | Exception = future.result()
+                except Exception as exc:
+                    outcome = exc
 
-            if isinstance(outcome, DownloadCancelled):
-                # A cancellation raised without the shared event set is a real
-                # error of the asset, not a batch-level stop.
+                if isinstance(outcome, DownloadCancelled):
+                    # A cancellation raised without the shared event set is a
+                    # real error of the asset, not a batch-level stop.
+                    results[index] = outcome
+                    if not stop_event.is_set():
+                        processed += 1
+                        if on_progress is not None:
+                            on_progress(assets[index], processed, total)
+                    continue
+
                 results[index] = outcome
-                if not stop_event.is_set():
-                    processed += 1
-                    if on_progress is not None:
-                        on_progress(assets[index], processed, total)
-                continue
-
-            results[index] = outcome
-            processed += 1
-            if on_progress is not None:
-                on_progress(assets[index], processed, total)
+                processed += 1
+                if on_progress is not None:
+                    on_progress(assets[index], processed, total)
     except BaseException:
         stop_event.set()
         for pending in futures:

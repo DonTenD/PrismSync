@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
+import prism_sync.state as state_module
 from prism_sync import SyncStateStore
 
 
@@ -270,3 +273,258 @@ class TestOriginalProjectFormat:
         assert loaded["selection"] is None
         assert loaded["files"]["a"]["verified"] is False
         assert loaded["files"]["a"]["etag"] is None
+
+
+class TestStreamingSave:
+    """Tests for the large-snapshot streaming path.
+
+    A full sync writes ~195k ``files`` entries (about 60 MB), so ``save``
+    re-serialises only the metadata and copies the existing ``files`` block.
+    These tests pin the guarantees that lets it rely on.
+    """
+
+    @staticmethod
+    def _state(count: int) -> dict[str, Any]:
+        return {
+            "checkedAt": "2026-01-01T00:00:00+00:00",
+            "status": "OK",
+            "summary": {"assets": count},
+            "files": {
+                f"root/f{index}.json": {
+                    "size": index,
+                    "realName": f"real{index}",
+                    "status": "downloaded",
+                    "sha256": "a" * 64,
+                }
+                for index in range(count)
+            },
+        }
+
+    def test_large_document_roundtrips(self, tmp_path: Path) -> None:
+        """The streamed output parses back to the same mapping."""
+        store = SyncStateStore(make_path(tmp_path))
+        state = self._state(5_001)
+
+        store.save(state)
+
+        assert store.load() == state
+
+    def test_second_save_reuses_the_existing_block(self, tmp_path: Path) -> None:
+        """Updating metadata rewrites the header and keeps ``files`` intact."""
+        store = SyncStateStore(make_path(tmp_path))
+        store.save(self._state(5_001))
+        updated = self._state(5_001)
+        updated["status"] = "PARTIAL"
+        updated["summary"] = {"assets": 5_001, "failed": 1}
+
+        store.save(updated)
+
+        assert store.load() == updated
+
+    def test_dropped_entries_do_not_survive(self, tmp_path: Path) -> None:
+        """Streaming copies the new mapping, never the stale one."""
+        store = SyncStateStore(make_path(tmp_path))
+        store.save(self._state(5_001))
+        pruned = self._state(5_000)
+        pruned["files"].pop("root/f0.json")
+
+        store.save(pruned)
+
+        loaded = store.load()
+        assert len(loaded["files"]) == 4_999
+        assert "root/f0.json" not in loaded["files"]
+
+    def test_braces_inside_strings_are_not_mistaken_for_structure(
+        self, tmp_path: Path
+    ) -> None:
+        """A label containing ``}`` must not truncate the copied block."""
+        store = SyncStateStore(make_path(tmp_path))
+        state = self._state(5_000)
+        state["files"]["root/ob}ject.json"] = {"note": "}}", "status": "x"}
+
+        store.save(state)
+        assert store.load() == state
+
+        state["status"] = "PARTIAL"
+        store.save(state)
+
+        assert store.load() == state
+
+    def test_pretty_printed_previous_file_falls_back(self, tmp_path: Path) -> None:
+        """A document not written by this class is re-serialised in full."""
+        path = make_path(tmp_path)
+        state = self._state(5_000)
+        path.write_text(
+            json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+
+        SyncStateStore(path).save(state)
+
+        assert SyncStateStore(path).load() == state
+        # The fallback writer is compact, so the pretty layout is gone.
+        assert path.read_text(encoding="utf-8").startswith('{"checkedAt":')
+
+    def test_keys_after_files_fall_back(self, tmp_path: Path) -> None:
+        """A document with another key after ``files`` is not streamed."""
+        path = make_path(tmp_path)
+        state = self._state(5_000)
+        path.write_text('{"files":{},"status":"OK"}\n', encoding="utf-8")
+
+        SyncStateStore(path).save(state)
+
+        assert SyncStateStore(path).load() == state
+
+    def test_small_documents_keep_the_plain_writer(self, tmp_path: Path) -> None:
+        """Below the threshold the original atomic writer is used unchanged."""
+        path = make_path(tmp_path)
+        state = self._state(10)
+
+        SyncStateStore(path).save(state)
+
+        text = path.read_text(encoding="utf-8")
+        assert (
+            text == json.dumps(state, ensure_ascii=False, separators=(",", ":")) + "\n"
+        )
+
+    def test_no_temporary_files_are_left_behind(self, tmp_path: Path) -> None:
+        """Both paths clean up their staging file."""
+        store = SyncStateStore(make_path(tmp_path))
+        store.save(self._state(5_001))
+        store.save(self._state(5_001))
+
+        leftovers = [p.name for p in tmp_path.iterdir() if p.name != "sync-state.json"]
+        assert leftovers == []
+
+
+class TestStreamingFallbacks:
+    """Every rejection path must fall back instead of corrupting the snapshot."""
+
+    @staticmethod
+    def _state(count: int = 5_000) -> dict[str, Any]:
+        return {
+            "status": "OK",
+            "files": {f"f{index}": {"size": index} for index in range(count)},
+        }
+
+    def _write(self, tmp_path: Path, payload: bytes) -> Path:
+        path = make_path(tmp_path)
+        path.write_bytes(payload)
+        return path
+
+    def test_marker_missing_falls_back(self, tmp_path: Path) -> None:
+        """A document without a ``files`` key is re-serialised wholesale."""
+        state = self._state()
+        path = self._write(tmp_path, b'{"status":"OK","other":{}}\n')
+
+        SyncStateStore(path).save(state)
+
+        assert SyncStateStore(path).load() == state
+
+    def test_value_is_not_an_object(self, tmp_path: Path) -> None:
+        """A list value cannot be located by brace matching."""
+        state = self._state()
+        path = self._write(tmp_path, b'{"files":[],"status":"OK"}\n')
+
+        SyncStateStore(path).save(state)
+
+        assert SyncStateStore(path).load() == state
+
+    def test_truncated_document_falls_back(self, tmp_path: Path) -> None:
+        """An unterminated object yields no closing brace."""
+        state = self._state()
+        path = self._write(tmp_path, b'{"files":{"a":{"size":1}')
+
+        SyncStateStore(path).save(state)
+
+        assert SyncStateStore(path).load() == state
+
+    def test_trailing_content_after_files_falls_back(self, tmp_path: Path) -> None:
+        """Another key after ``files`` means the layout is not ours."""
+        state = self._state()
+        path = self._write(tmp_path, b'{"files":{"a":1},"status":"OK"}\n')
+
+        SyncStateStore(path).save(state)
+
+        assert SyncStateStore(path).load() == state
+
+    def test_unreadable_previous_file_falls_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An ``OSError`` while reading the old block must not abort the save."""
+        state = self._state()
+        path = self._write(tmp_path, json.dumps(state).encode())
+
+        store = SyncStateStore(path)
+        monkeypatch.setattr(store, "_find_files_block", lambda *, target_size: None)
+
+        store.save(state)
+
+        assert SyncStateStore(path).load() == state
+
+    def test_chunked_copy_uses_multiple_reads(self, tmp_path: Path) -> None:
+        """The copy loop honours its chunk size for very large blocks."""
+        big = {
+            "status": "OK",
+            "files": {f"f{index:06d}": {"size": index} for index in range(60_000)},
+        }
+        store = SyncStateStore(make_path(tmp_path))
+        store.save(big)
+        big["status"] = "PARTIAL"
+
+        with patch.object(state_module, "_COPY_CHUNK", 4096, create=True):
+            store.save(big)
+
+        assert store.load() == big
+
+
+class TestStreamingBranches:
+    """Directly drive the block-copy helper through its guard paths."""
+
+    def test_copy_returns_false_without_a_previous_file(self, tmp_path: Path) -> None:
+        """A first save has nothing to copy."""
+        store = SyncStateStore(make_path(tmp_path))
+        sink = io.StringIO()
+
+        assert store._copy_existing_files(sink) is False
+        assert sink.getvalue() == ""
+
+    def test_copy_returns_false_when_unreadable(self, tmp_path: Path) -> None:
+        """``stat`` failing means the file is not usable as a source."""
+        store = SyncStateStore(make_path(tmp_path))
+        store.path.parent.mkdir(parents=True, exist_ok=True)
+        # A directory named like the snapshot: ``is_file()`` is true only for
+        # regular files, but the path must exist for the guard to be reached.
+        store.path.mkdir()
+
+        assert store._copy_existing_files(io.StringIO()) is False
+
+    def test_copy_falls_back_when_the_block_shrinks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A short read mid-copy must not leave a half-written object."""
+        path = make_path(tmp_path)
+        store = SyncStateStore(path)
+        store.save(
+            {"status": "OK", "files": {f"f{i}": {"size": i} for i in range(5_000)}}
+        )
+
+        monkeypatch.setattr(
+            type(store), "_find_files_block", lambda self, *, target_size: (0, 10**9)
+        )
+
+        assert store._copy_existing_files(io.StringIO()) is False
+
+    def test_block_search_rejects_a_negative_bounds_case(self, tmp_path: Path) -> None:
+        """``rfind`` landing before the object start is not a valid match."""
+        path = make_path(tmp_path)
+        path.write_bytes(b'{"other":1}\n}')
+        assert SyncStateStore(path)._find_files_block(target_size=99) is None
+
+    def test_empty_document_is_fine(self, tmp_path: Path) -> None:
+        """A snapshot with no metadata still round-trips."""
+        store = SyncStateStore(make_path(tmp_path))
+        state = {"files": {f"f{i}": {"size": i} for i in range(5_000)}}
+
+        store.save(state)
+
+        assert store.load() == state

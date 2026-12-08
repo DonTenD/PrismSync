@@ -1,5 +1,7 @@
-"""Tests for the read-only ``--check`` and ``--list-types`` commands."""
-
+# mypy cannot follow the module-level monkeypatching the CLI tests rely on:
+# they replace attributes on ``prism_sync.cli`` (and read objects back out
+# of recording closures), which mypy sees as ``object``/missing attributes.
+# pyright: reportGeneralTypeIssues=false, reportAttributeAccessIssue=false
 from __future__ import annotations
 
 import json
@@ -8,7 +10,7 @@ from pathlib import Path
 import pytest
 
 import prism_sync.cli as cli_module
-from prism_sync.catalog_stats import _build_type_stats
+from prism_sync.catalog_stats import build_type_stats
 from prism_sync.cli import main
 from prism_sync.models import (
     AssetInfoEntry,
@@ -20,6 +22,8 @@ from prism_sync.models import (
 )
 from prism_sync.selection import Selection, TypeStat
 from prism_sync.version import VersionError
+
+from .helpers.outcomes import up_to_date_outcome
 
 VALID_VERSION = "20006500@Y/Hfn4F3ipto1cz9Xl5Djro="
 PROFILE_OK = {"gameVersion": "9.9.9", "versionHash": "abc"}
@@ -658,7 +662,7 @@ class TestCombinations:
 class TestBuildTypeStats:
     def test_splits_selected_and_total(self) -> None:
         assets = [_asset("txt", 10), _asset("png", 5)]
-        stats = _build_type_stats(assets, Selection(types=frozenset({"txt"})))
+        stats = build_type_stats(assets, Selection(types=frozenset({"txt"})))
 
         assert stats == [
             TypeStat("png", 1, 5, 0, 0),
@@ -666,16 +670,16 @@ class TestBuildTypeStats:
         ]
 
     def test_empty_input(self) -> None:
-        assert _build_type_stats([], Selection()) == []
+        assert build_type_stats([], Selection()) == []
 
     def test_sorted_output(self) -> None:
         assets = [_asset("b", 1), _asset("a", 1), _asset("c", 1)]
-        names = [stat.type_name for stat in _build_type_stats(assets, Selection())]
+        names = [stat.type_name for stat in build_type_stats(assets, Selection())]
         assert names == ["a", "b", "c"]
 
     def test_max_size_filter(self) -> None:
         assets = [_asset("txt", 10), _asset("txt", 1000)]
-        stats = _build_type_stats(assets, Selection(max_size=100))
+        stats = build_type_stats(assets, Selection(max_size=100))
         assert stats == [TypeStat("txt", 2, 1010, 1, 10)]
 
 
@@ -878,19 +882,7 @@ class TestReadOnlyFlagConflicts:
 
         def fake_sync(*args: object, **kwargs: object) -> object:
             seen.update(kwargs)
-            from prism_sync.sync import SyncOutcome
-
-            return SyncOutcome(
-                result=None,
-                downloaded=0,
-                skipped=0,
-                failed=0,
-                resumed=0,
-                catalogs=0,
-                assets=0,
-                pruned=0,
-                unchanged=True,
-            )
+            return up_to_date_outcome()
 
         monkeypatch.setattr(cli_module, "sync_if_needed", fake_sync)
         _patch_remote(monkeypatch)
@@ -926,12 +918,19 @@ class TestReadOnlyFlagConflicts:
         assert seen.get("force") is True
 
 
-class TestStatsArePrivate:
-    def test_not_exported(self) -> None:
+class TestStatsArePublic:
+    def test_exported_under_a_public_name(self) -> None:
+        """The CLI may import it, so it is public API, not a private helper."""
         import prism_sync
 
-        assert "build_type_stats" not in prism_sync.__all__
-        assert not hasattr(prism_sync, "build_type_stats")
+        assert "build_type_stats" in prism_sync.__all__
+        assert callable(prism_sync.build_type_stats)
+
+    def test_private_alias_is_gone(self) -> None:
+        """The underscore name was only ever an implementation detail."""
+        import prism_sync.catalog_stats as stats
+
+        assert not hasattr(stats, "_build_type_stats")
 
 
 # --------------------------------------------------------------------------
@@ -1103,3 +1102,43 @@ class TestRuntimeErrorsStayDistinct:
         )
 
         assert code == cli_module.EXIT_PROFILE
+
+
+class TestInsecureBaseUrlWarning:
+    """Plain HTTP is allowed for local mirrors but never silently."""
+
+    def test_http_url_warns(self) -> None:
+        from prism_sync.cli import _insecure_base_url_warning
+
+        message = _insecure_base_url_warning(
+            cli_module.ConnectionOptions(base_url="http://127.0.0.1:8080")
+        )
+
+        assert message is not None
+        assert "plain HTTP" in message
+        assert "integrity" in message
+
+    def test_https_url_is_silent(self) -> None:
+        from prism_sync.cli import _insecure_base_url_warning
+
+        assert (
+            _insecure_base_url_warning(
+                cli_module.ConnectionOptions(base_url="https://cdn.example")
+            )
+            is None
+        )
+
+    def test_default_is_silent(self) -> None:
+        from prism_sync.cli import _insecure_base_url_warning
+
+        assert _insecure_base_url_warning(cli_module.ConnectionOptions()) is None
+
+    def test_scheme_match_is_case_insensitive(self) -> None:
+        from prism_sync.cli import _insecure_base_url_warning
+
+        assert (
+            _insecure_base_url_warning(
+                cli_module.ConnectionOptions(base_url="HTTP://mirror.local")
+            )
+            is not None
+        )

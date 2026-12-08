@@ -49,8 +49,17 @@ def _load_previous_entries(store: SyncStateStore) -> dict[str, dict[str, Any]]:
 
 
 def _result_record(asset: CatalogAsset, outcome: Any) -> dict[str, Any]:
-    """Build the ``files`` entry for one processed asset."""
+    """Build the ``files`` entry for one processed asset.
+
+    Cloud Storage returns the MD5 twice: as ``x-goog-hash: md5=...`` and as the
+    quoted ``etag``.  For every real asset they are the same digest, so the
+    quoted form is dropped; ``rawMd5`` alone carries the information and the
+    snapshot stays about 45 bytes per entry smaller.
+    """
     if isinstance(outcome, DownloadResult):
+        etag = outcome.etag
+        if etag is not None and _etag_is_the_md5(etag, outcome.raw_md5):
+            etag = None
         return {
             "size": outcome.size,
             "rawSize": outcome.raw_size,
@@ -59,7 +68,7 @@ def _result_record(asset: CatalogAsset, outcome: Any) -> dict[str, Any]:
             "verified": outcome.verified,
             "rawMd5": outcome.raw_md5,
             "sha256": outcome.sha256,
-            "etag": outcome.etag,
+            "etag": etag,
         }
     return {
         "size": None,
@@ -67,6 +76,21 @@ def _result_record(asset: CatalogAsset, outcome: Any) -> dict[str, Any]:
         "status": "failed",
         "error": str(outcome),
     }
+
+
+def _etag_is_the_md5(etag: str, raw_md5: str | None) -> bool:
+    """Return whether ``etag`` is just the quoted MD5 already stored separately.
+
+    Args:
+        etag: ``ETag`` header value as received.
+        raw_md5: Hex MD5 digest recorded for the same object.
+
+    Returns:
+        ``True`` when the ETag carries no information the MD5 does not.
+    """
+    if raw_md5 is None:
+        return False
+    return etag.strip().strip('"').lower() == raw_md5.lower()
 
 
 def _snapshot_files(

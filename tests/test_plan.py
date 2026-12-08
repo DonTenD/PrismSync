@@ -21,6 +21,8 @@ from prism_sync.models import (
 from prism_sync.plan import build_sync_plan, free_bytes_for
 from prism_sync.selection import Selection
 
+from .helpers.outcomes import up_to_date_outcome
+
 VALID_VERSION = "20006500@Y/Hfn4F3ipto1cz9Xl5Djro="
 PROFILE_OK = {"gameVersion": "9.9.9", "versionHash": "abc"}
 
@@ -335,7 +337,7 @@ class TestFreeSpace:
         def boom(path: object) -> object:
             raise OSError("no such device")
 
-        monkeypatch.setattr(plan_module.shutil, "disk_usage", boom)
+        monkeypatch.setattr("prism_sync.plan.shutil.disk_usage", boom)
         assert free_bytes_for(tmp_path) is None
 
     def test_plan_reports_enough_space(self, tmp_path: Path) -> None:
@@ -803,19 +805,7 @@ class TestNormalSyncUnchanged:
 
         def fake_sync(*args: object, **kwargs: object) -> object:
             called.append(args)
-            from prism_sync.sync import SyncOutcome
-
-            return SyncOutcome(
-                result=None,
-                downloaded=0,
-                skipped=0,
-                failed=0,
-                resumed=0,
-                catalogs=0,
-                assets=0,
-                pruned=0,
-                unchanged=True,
-            )
+            return up_to_date_outcome()
 
         monkeypatch.setattr(cli_module, "sync_if_needed", fake_sync)
         monkeypatch.setattr(cli_module, "HttpClient", _NoNetClient)
@@ -1088,3 +1078,64 @@ class TestRemovedWithFailedEntries:
         err = capsys.readouterr().err
         assert "removed: 1" in err
         assert not (out / "raw" / "never.txt").exists(), "no file was ever created"
+
+
+class TestClassificationCost:
+    """The classifier must stay cheap: one ``stat`` per asset at most.
+
+    A full catalog holds ~195k assets, so calling ``Path.exists()`` and then
+    ``Path.is_file()`` (two system calls each) costs 390k calls per dry run.
+    """
+
+    def _stat_calls(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        calls: list[str] = []
+        real_stat = Path.stat
+
+        def counting(self: Path, *args: Any, **kwargs: Any) -> Any:
+            calls.append(str(self))
+            return real_stat(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", counting)
+        return calls
+
+    def test_missing_file_costs_one_stat(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An absent file is detected from the failed ``stat`` alone."""
+        asset = _asset(tmp_path, "txt", 4)
+        downloader = _downloader()
+        calls = self._stat_calls(monkeypatch)
+
+        assert downloader.classify_existing(asset) == "added"
+        assert calls == [str(Path(asset.output_path))]
+
+    def test_existing_file_costs_one_stat(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A recorded file reuses the size read by ``classify_existing``."""
+        (tmp_path / "raw").mkdir(parents=True)
+        asset = _asset(tmp_path, "txt", 4)
+        Path(asset.output_path).write_bytes(b"abcd")
+        previous = {
+            asset.relative_path: {
+                "size": 4,
+                "realName": asset.real_name,
+                "status": "downloaded",
+            }
+        }
+        downloader = _downloader(previous=previous)
+        calls = self._stat_calls(monkeypatch)
+
+        assert downloader.classify_existing(asset) == "unchanged"
+        assert calls == [str(Path(asset.output_path))]
+
+    def test_force_never_touches_the_filesystem(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``--force`` re-downloads everything, so it needs no ``stat``."""
+        asset = _asset(tmp_path, "txt", 4)
+        downloader = _downloader(force=True)
+        calls = self._stat_calls(monkeypatch)
+
+        assert downloader.classify_existing(asset) == "changed"
+        assert calls == []

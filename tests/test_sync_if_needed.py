@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import pytest
 
@@ -123,11 +123,11 @@ def _wire(
             self.downloaded.append(asset.relative_path)
             behaviour = behaviours.get(asset.entry.label)
             if callable(behaviour):
-                return behaviour(asset)
+                return cast("DownloadResult", behaviour(asset))
             if isinstance(behaviour, BaseException):
                 raise behaviour
             if behaviour is not None:
-                return behaviour
+                return cast("DownloadResult", behaviour)
             return DownloadResult(
                 status="downloaded", size=4, raw_size=4, verified=True
             )
@@ -326,6 +326,7 @@ class TestMarkerConditions:
         assert local is not None
         assert local.game_version == GAME_VERSION
         assert local.resource_version == VERSION
+        assert outcome.result is not None
         assert local.catalog_fingerprint == outcome.result.catalog_fingerprint
 
     def test_failure_blocks_marker(

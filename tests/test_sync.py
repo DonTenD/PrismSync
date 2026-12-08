@@ -7,7 +7,7 @@ import hashlib
 import json
 import threading
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import pytest
 
@@ -140,11 +140,11 @@ def _wire(
             self.downloaded.append(asset.relative_path)
             behaviour = behaviours.get(asset.entry.label)
             if callable(behaviour):
-                return behaviour(asset)
+                return cast("DownloadResult", behaviour(asset))
             if isinstance(behaviour, BaseException):
                 raise behaviour
             if behaviour is not None:
-                return behaviour
+                return cast("DownloadResult", behaviour)
             return DownloadResult(
                 status="downloaded", size=4, raw_size=4, verified=True
             )
@@ -697,3 +697,77 @@ class TestSnapshotSerializable:
         assert json.loads(raw)  # parses
         assert "bad" in raw
         assert "ValueError" not in raw
+
+
+class TestResultRecord:
+    """The snapshot must not store the same digest twice."""
+
+    @staticmethod
+    def _asset() -> Any:
+        from prism_sync.models import (
+            CatalogAsset,
+            CatalogEntry,
+            ResourceType,
+        )
+
+        entry = CatalogEntry(
+            label="root/raw/a.bin",
+            type_name="bin",
+            size=4,
+            checksum=1,
+            seed=0,
+            label_crc=0,
+            priority=0,
+            resource_type=ResourceType.RawPlain,
+        )
+        return CatalogAsset(
+            entry=entry,
+            catalog_label="root",
+            output_path="a.bin",
+            relative_path="raw/a.bin",
+            real_name="real",
+        )
+
+    def _result(self, *, etag: str | None, raw_md5: str | None) -> Any:
+        from prism_sync.downloader import DownloadResult
+
+        return DownloadResult(
+            status="downloaded",
+            size=4,
+            raw_size=4,
+            verified=True,
+            raw_md5=raw_md5,
+            sha256="a" * 64,
+            etag=etag,
+        )
+
+    def test_quoted_md5_etag_is_dropped(self) -> None:
+        """GCS repeats the MD5 in the ETag; the duplicate is not persisted."""
+        from prism_sync.sync import _result_record
+
+        md5 = "d41d8cd98f00b204e9800998ecf8427e"
+        record = _result_record(
+            self._asset(), self._result(etag=f'"{md5}"', raw_md5=md5)
+        )
+
+        assert record["rawMd5"] == md5
+        assert record["etag"] is None
+
+    def test_differing_etag_is_kept(self) -> None:
+        """A multipart upload has an ETag that is *not* the MD5."""
+        from prism_sync.sync import _result_record
+
+        record = _result_record(
+            self._asset(),
+            self._result(etag='"abc-3"', raw_md5="d41d8cd98f00b204e9800998ecf8427e"),
+        )
+
+        assert record["etag"] == '"abc-3"'
+
+    def test_etag_kept_when_no_md5_was_seen(self) -> None:
+        """Without an MD5 the ETag is the only identity left."""
+        from prism_sync.sync import _result_record
+
+        record = _result_record(self._asset(), self._result(etag='"abc"', raw_md5=None))
+
+        assert record["etag"] == '"abc"'

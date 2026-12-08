@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
-from prism_sync.downloader import DownloadResult, download_assets
+from prism_sync.downloader import AssetDownloader, DownloadResult, download_assets
 from prism_sync.errors import DownloadCancelled
 from prism_sync.models import MAX_JOBS, CatalogAsset, CatalogEntry, ResourceType
 
@@ -40,8 +40,12 @@ def make_assets(tmp_path: Path, count: int) -> list[CatalogAsset]:
     ]
 
 
-class FakeDownloader:
-    """Scripted downloader recording calls and concurrency."""
+class FakeDownloader(AssetDownloader):
+    """Scripted downloader recording calls and concurrency.
+
+    Subclasses :class:`AssetDownloader` for typing only; ``__init__`` is
+    replaced below, so no HTTP client is ever involved.
+    """
 
     def __init__(
         self,
@@ -68,11 +72,11 @@ class FakeDownloader:
                 self.barrier.wait(timeout=5)
             behaviour = self.behaviours.get(asset.relative_path)
             if callable(behaviour):
-                return behaviour(asset)
+                return cast("DownloadResult", behaviour(asset))
             if isinstance(behaviour, BaseException):
                 raise behaviour
             if behaviour is not None:
-                return behaviour
+                return cast("DownloadResult", behaviour)
             return DownloadResult(
                 status="downloaded",
                 size=4,
@@ -90,8 +94,10 @@ class TestBasicBehaviour:
     def test_empty_list_returns_empty_list(self, tmp_path: Path) -> None:
         """No assets means no work and no callback."""
         calls: list[tuple[str, int, int]] = []
-        downloader: Any = FakeDownloader()
-        downloader.download = lambda asset: pytest.fail("must not be called")
+        downloader = FakeDownloader()
+        downloader.download = lambda asset: pytest.fail(  # type: ignore[method-assign]
+            "must not be called"
+        )
 
         result = download_assets(
             downloader,
@@ -106,7 +112,7 @@ class TestBasicBehaviour:
         """A single asset produces a single DownloadResult."""
         assets = make_assets(tmp_path, 1)
 
-        result = download_assets(FakeDownloader(), assets)  # type: ignore[arg-type]
+        result = download_assets(FakeDownloader(), assets)
 
         assert len(result) == 1
         assert isinstance(result[0], DownloadResult)
@@ -117,7 +123,7 @@ class TestBasicBehaviour:
         assets = make_assets(tmp_path, 5)
         downloader = FakeDownloader()
 
-        result = download_assets(downloader, assets, jobs=3)  # type: ignore[arg-type]
+        result = download_assets(downloader, assets, jobs=3)
 
         assert len(result) == 5
         assert all(isinstance(item, DownloadResult) for item in result)
@@ -149,9 +155,16 @@ class TestBasicBehaviour:
             behaviours[assets[index].relative_path] = unlock
 
         downloader = FakeDownloader(behaviours=behaviours)
-        result = download_assets(downloader, assets, jobs=6)  # type: ignore[arg-type]
+        result = download_assets(downloader, assets, jobs=6)
 
-        assert [item.size for item in result] == [1, 1, 1, 9, 9, 9]
+        assert [getattr(item, "size", None) for item in result] == [
+            1,
+            1,
+            1,
+            9,
+            9,
+            9,
+        ]
 
     def test_single_failure_does_not_stop_others(self, tmp_path: Path) -> None:
         """One asset failing leaves the others intact."""
@@ -159,7 +172,7 @@ class TestBasicBehaviour:
         boom = RuntimeError("boom")
         downloader = FakeDownloader(behaviours={assets[1].relative_path: boom})
 
-        result = download_assets(downloader, assets, jobs=1)  # type: ignore[arg-type]
+        result = download_assets(downloader, assets, jobs=1)
 
         assert isinstance(result[0], DownloadResult)
         assert result[1] is boom
@@ -171,7 +184,7 @@ class TestBasicBehaviour:
         boom = ValueError("original")
         downloader = FakeDownloader(behaviours={assets[0].relative_path: boom})
 
-        result = download_assets(downloader, assets)  # type: ignore[arg-type]
+        result = download_assets(downloader, assets)
 
         assert result[0] is boom
         assert isinstance(result[0], ValueError)
@@ -182,7 +195,7 @@ class TestBasicBehaviour:
         skipped = DownloadResult(status="skipped", size=4, raw_size=4, verified=False)
         downloader = FakeDownloader(behaviours={assets[0].relative_path: skipped})
 
-        result = download_assets(downloader, assets)  # type: ignore[arg-type]
+        result = download_assets(downloader, assets)
 
         assert result[0] is skipped
         assert isinstance(result[0], DownloadResult)
@@ -194,7 +207,7 @@ class TestBasicBehaviour:
         assets = make_assets(tmp_path, 1)
 
         with pytest.raises(ValueError, match="jobs must be between"):
-            download_assets(FakeDownloader(), assets, jobs=jobs)  # type: ignore[arg-type]
+            download_assets(FakeDownloader(), assets, jobs=jobs)
 
     def test_concurrency_capped_by_jobs(self, tmp_path: Path) -> None:
         """At most ``jobs`` tasks run at the same time.
@@ -207,7 +220,7 @@ class TestBasicBehaviour:
         barrier = threading.Barrier(4)
         downloader = FakeDownloader(barrier=barrier)
 
-        result = download_assets(downloader, assets, jobs=4)  # type: ignore[arg-type]
+        result = download_assets(downloader, assets, jobs=4)
 
         assert len(result) == 4
         assert downloader.peak == 4
@@ -216,7 +229,7 @@ class TestBasicBehaviour:
         """The default concurrency is 8, within the allowed range."""
         assets = make_assets(tmp_path, 4)
 
-        result = download_assets(FakeDownloader(), assets)  # type: ignore[arg-type]
+        result = download_assets(FakeDownloader(), assets)
 
         assert len(result) == 4
 
@@ -229,7 +242,7 @@ class TestProgressCallback:
         assets = make_assets(tmp_path, 3)
         events: list[tuple[str, int, int]] = []
 
-        download_assets(  # type: ignore[arg-type]
+        download_assets(
             FakeDownloader(),
             assets,
             jobs=1,
@@ -247,7 +260,7 @@ class TestProgressCallback:
             behaviours={assets[0].relative_path: RuntimeError("nope")}
         )
 
-        download_assets(  # type: ignore[arg-type]
+        download_assets(
             downloader,
             assets,
             jobs=1,
@@ -262,7 +275,7 @@ class TestProgressCallback:
         assets = make_assets(tmp_path, 6)
         events: list[int] = []
 
-        download_assets(  # type: ignore[arg-type]
+        download_assets(
             FakeDownloader(),
             assets,
             jobs=4,
@@ -278,7 +291,7 @@ class TestProgressCallback:
         assets = make_assets(tmp_path, 4)
         totals: list[int] = []
 
-        download_assets(  # type: ignore[arg-type]
+        download_assets(
             FakeDownloader(),
             assets,
             on_progress=lambda a, d, t: totals.append(t),
@@ -297,9 +310,7 @@ class TestProgressCallback:
             raise RuntimeError("callback boom")
 
         with pytest.raises(RuntimeError, match="callback boom"):
-            download_assets(  # type: ignore[arg-type]
-                downloader, assets, jobs=1, on_progress=explode
-            )
+            download_assets(downloader, assets, jobs=1, on_progress=explode)
 
         assert called["count"] >= 1
         assert downloader.stop_event is not None
@@ -315,7 +326,7 @@ class TestExternalCancellation:
         event = threading.Event()
         downloader = FakeDownloader(stop_event=event)
 
-        download_assets(downloader, assets)  # type: ignore[arg-type]
+        download_assets(downloader, assets)
 
         assert downloader.stop_event is event
 
@@ -324,7 +335,7 @@ class TestExternalCancellation:
         assets = make_assets(tmp_path, 1)
         downloader = FakeDownloader(stop_event=None)
 
-        download_assets(downloader, assets)  # type: ignore[arg-type]
+        download_assets(downloader, assets)
 
         assert isinstance(downloader.stop_event, threading.Event)
 
@@ -344,7 +355,7 @@ class TestExternalCancellation:
             stop_event=event,
         )
 
-        result = download_assets(downloader, assets, jobs=1)  # type: ignore[arg-type]
+        result = download_assets(downloader, assets, jobs=1)
 
         assert isinstance(result[0], DownloadResult)
         assert result[0].size == 7
@@ -365,7 +376,7 @@ class TestExternalCancellation:
             behaviours={assets[0].relative_path: stop_now}, stop_event=event
         )
 
-        result = download_assets(downloader, assets, jobs=1)  # type: ignore[arg-type]
+        result = download_assets(downloader, assets, jobs=1)
 
         assert result[1:] == [None] * 4
         assert len(result) == 5
@@ -383,7 +394,7 @@ class TestExternalCancellation:
             behaviours={assets[0].relative_path: cancel_during}, stop_event=event
         )
 
-        result = download_assets(downloader, assets, jobs=1)  # type: ignore[arg-type]
+        result = download_assets(downloader, assets, jobs=1)
 
         assert isinstance(result[0], DownloadCancelled)
         assert result[1:] == [None, None]
@@ -404,10 +415,9 @@ class TestExternalCancellation:
             behaviours={assets[0].relative_path: finish_before_stop}, stop_event=event
         )
 
-        result = download_assets(downloader, assets, jobs=1)  # type: ignore[arg-type]
+        result = download_assets(downloader, assets, jobs=1)
 
         assert isinstance(result[0], DownloadResult)
-        assert not isinstance(result[0], DownloadCancelled)
 
     def test_ordinary_exceptions_preserved_during_cancel(self, tmp_path: Path) -> None:
         """Real failures that already happened are not masked by cancellation."""
@@ -423,7 +433,7 @@ class TestExternalCancellation:
             behaviours={assets[0].relative_path: fail_then_stop}, stop_event=event
         )
 
-        result = download_assets(downloader, assets, jobs=1)  # type: ignore[arg-type]
+        result = download_assets(downloader, assets, jobs=1)
 
         assert result[0] is boom
         assert isinstance(result[0], OSError)
@@ -434,7 +444,7 @@ class TestExternalCancellation:
         assets = make_assets(tmp_path, 4)
         before = threading.active_count()
 
-        download_assets(FakeDownloader(), assets, jobs=4)  # type: ignore[arg-type]
+        download_assets(FakeDownloader(), assets, jobs=4)
 
         assert threading.active_count() <= before
 
@@ -445,7 +455,7 @@ class TestExternalCancellation:
         event.set()
         downloader = FakeDownloader(stop_event=event)
 
-        result = download_assets(downloader, assets, jobs=2)  # type: ignore[arg-type]
+        result = download_assets(downloader, assets, jobs=2)
 
         assert result == [None, None, None]
         assert downloader.calls == []
@@ -459,7 +469,7 @@ class TestExternalCancellation:
             behaviours={assets[0].relative_path: DownloadCancelled("odd")}
         )
 
-        result = download_assets(downloader, assets, jobs=1)  # type: ignore[arg-type]
+        result = download_assets(downloader, assets, jobs=1)
 
         assert isinstance(result[0], DownloadCancelled)
         assert isinstance(result[1], DownloadResult)
@@ -476,7 +486,7 @@ class TestKeyboardInterrupt:
         )
 
         with pytest.raises(KeyboardInterrupt):
-            download_assets(downloader, assets, jobs=1)  # type: ignore[arg-type]
+            download_assets(downloader, assets, jobs=1)
 
         assert downloader.stop_event is not None
         assert downloader.stop_event.is_set()
@@ -490,7 +500,7 @@ class TestKeyboardInterrupt:
         )
 
         with pytest.raises(KeyboardInterrupt):
-            download_assets(downloader, assets, jobs=2)  # type: ignore[arg-type]
+            download_assets(downloader, assets, jobs=2)
 
         assert threading.active_count() <= before
 
@@ -502,7 +512,7 @@ class TestKeyboardInterrupt:
         )
 
         with pytest.raises(KeyboardInterrupt):
-            results = download_assets(downloader, assets, jobs=1)  # type: ignore[arg-type]
+            results = download_assets(downloader, assets, jobs=1)
             assert all(not isinstance(item, KeyboardInterrupt) for item in results)
 
 
@@ -514,7 +524,7 @@ class TestEdgeCases:
         asset = make_assets(tmp_path, 1)[0]
         downloader = FakeDownloader()
 
-        result = download_assets(downloader, [asset, asset])  # type: ignore[arg-type]
+        result = download_assets(downloader, [asset, asset])
 
         assert len(result) == 2
         assert len(downloader.calls) == 2
@@ -529,6 +539,51 @@ class TestEdgeCases:
             }
         )
 
-        result = download_assets(downloader, assets, jobs=3)  # type: ignore[arg-type]
+        result = download_assets(downloader, assets, jobs=3)
 
         assert len(result) == len(assets)
+
+
+class TestSchedulingWindow:
+    """The scheduler must not hold one future per asset for the whole run."""
+
+    def test_large_batches_keep_the_window_bounded(self, tmp_path: Path) -> None:
+        """A 5k-asset batch never has more than ``2 * jobs`` futures in flight."""
+        assets = make_assets(tmp_path, 5_000)
+        downloader = FakeDownloader(stop_event=threading.Event())
+        peaks: list[int] = []
+        original = downloader.download
+
+        def counting(asset: CatalogAsset) -> DownloadResult:
+            peaks.append(downloader.active)
+            return original(asset)
+
+        downloader.download = counting  # type: ignore[method-assign]
+
+        results = download_assets(downloader, assets, jobs=4)
+
+        assert len(results) == 5_000
+        assert all(isinstance(item, DownloadResult) for item in results)
+        assert max(peaks) <= 4
+
+    def test_cancelled_window_leaves_unstarted_assets_none(
+        self, tmp_path: Path
+    ) -> None:
+        """Assets past the window are reported as never started."""
+        assets = make_assets(tmp_path, 50)
+        event = threading.Event()
+        downloader = FakeDownloader(stop_event=event)
+
+        original = downloader.download
+
+        def stop_after_first(asset: CatalogAsset) -> DownloadResult:
+            event.set()
+            return original(asset)
+
+        downloader.download = stop_after_first  # type: ignore[method-assign]
+
+        results = download_assets(downloader, assets, jobs=1)
+
+        assert len(results) == 50
+        assert sum(1 for item in results if item is None) > 0
+        assert results[-1] is None

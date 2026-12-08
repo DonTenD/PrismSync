@@ -1,10 +1,7 @@
-"""Tests for the command-line entry point.
-
-``sync`` parses its arguments and resolves a profile, then stops: the version
-query and the actual synchronization land in later stages.  These tests pin
-that contract so a later stage cannot silently start pretending to sync.
-"""
-
+# mypy cannot follow the module-level monkeypatching the CLI tests rely on:
+# they replace attributes on ``prism_sync.cli`` (and read objects back out
+# of recording closures), which mypy sees as ``object``/missing attributes.
+# pyright: reportGeneralTypeIssues=false, reportAttributeAccessIssue=false
 from __future__ import annotations
 
 import argparse
@@ -622,7 +619,7 @@ class TestConsoleTTY:
     def test_tty_progress_uses_carriage_return(self) -> None:
         """On a TTY the line is rewritten in place and finished at 100%."""
         stream = _FakeStream(tty=True)
-        console = Console(stream=stream)  # type: ignore[arg-type]
+        console = Console(stream=stream)
 
         console.progress(_asset(), 1, 2)
         console.progress(_asset(), 2, 2)
@@ -637,7 +634,7 @@ class TestConsoleTTY:
     def test_non_tty_progress_is_coarse(self) -> None:
         """Without a TTY only milestone lines are printed, not one per asset."""
         stream = _FakeStream(tty=False)
-        console = Console(stream=stream)  # type: ignore[arg-type]
+        console = Console(stream=stream)
 
         for done in range(1, 101):
             console.progress(_asset(), done, 100)
@@ -650,7 +647,7 @@ class TestConsoleTTY:
     def test_quiet_suppresses_progress(self) -> None:
         """``--quiet`` emits no progress at all."""
         stream = _FakeStream(tty=True)
-        console = Console(quiet=True, stream=stream)  # type: ignore[arg-type]
+        console = Console(quiet=True, stream=stream)
 
         console.progress(_asset(), 1, 1)
 
@@ -663,7 +660,7 @@ class TestConsoleModes:
     def test_status_suppressed_by_quiet(self) -> None:
         """Routine lines disappear under ``--quiet``."""
         stream = _FakeStream(tty=False)
-        console = Console(quiet=True, stream=stream)  # type: ignore[arg-type]
+        console = Console(quiet=True, stream=stream)
 
         console.status("synchronizing")
 
@@ -672,7 +669,7 @@ class TestConsoleModes:
     def test_error_always_shown(self) -> None:
         """Errors survive ``--quiet``."""
         stream = _FakeStream(tty=False)
-        console = Console(quiet=True, stream=stream)  # type: ignore[arg-type]
+        console = Console(quiet=True, stream=stream)
 
         console.error("boom")
 
@@ -681,11 +678,11 @@ class TestConsoleModes:
     def test_debug_requires_verbose(self) -> None:
         """Detail lines only appear with ``--verbose``."""
         quiet_stream = _FakeStream(tty=False)
-        Console(stream=quiet_stream).debug("hidden")  # type: ignore[arg-type]
+        Console(stream=quiet_stream).debug("hidden")
         assert quiet_stream.text == ""
 
         verbose_stream = _FakeStream(tty=False)
-        Console(verbose=True, stream=verbose_stream).debug("shown")  # type: ignore[arg-type]
+        Console(verbose=True, stream=verbose_stream).debug("shown")
         assert "shown" in verbose_stream.text
 
     def test_quiet_and_verbose_are_mutually_exclusive(self) -> None:

@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from prism_sync.hosttools import (
+    MAX_EXTRACTOR_OUTPUT_BYTES,
     AndroidHashResult,
     ExtractorInconclusive,
     ExtractorUnavailable,
@@ -426,3 +427,26 @@ class TestEncoding:
         result = extract_android_version_hash(COMMAND, runner=runner_with(data))
 
         assert result.device == "小米 K30 Pro 变焦版"
+
+
+class TestOutputSizeLimit:
+    """A misbehaving extractor must not be able to exhaust memory."""
+
+    def test_oversized_stdout_is_rejected(self) -> None:
+        runner = FakeRunner(stdout=b"x" * (MAX_EXTRACTOR_OUTPUT_BYTES + 1))
+
+        with pytest.raises(ExtractorInconclusive, match="stdout is too large"):
+            extract_android_version_hash(COMMAND, runner=runner)
+
+    def test_oversized_stderr_is_rejected(self) -> None:
+        runner = FakeRunner(
+            stdout=b"{}", stderr=b"e" * (MAX_EXTRACTOR_OUTPUT_BYTES + 1)
+        )
+
+        with pytest.raises(ExtractorInconclusive, match="stderr is too large"):
+            extract_android_version_hash(COMMAND, runner=runner)
+
+    def test_a_normal_payload_still_passes(self) -> None:
+        runner = runner_with(payload())
+
+        assert extract_android_version_hash(COMMAND, runner=runner).version_hash == HASH

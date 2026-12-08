@@ -130,10 +130,37 @@ class LocalHttpServer:
 
 @contextmanager
 def serve(routes: dict[str, Route]) -> Iterator[LocalHttpServer]:
-    """Run a local server for the duration of the ``with`` block."""
-    server = LocalHttpServer(routes)
-    server.start()
+    """Run a local server for the duration of the ``with`` block.
+
+    The suite runs under ``pytest-socket --disable-socket`` so a stray real
+    request fails instead of reaching the CDN.  This helper is the one place
+    that legitimately opens a socket, and it binds ``127.0.0.1`` on an ephemeral
+    port, so it re-enables sockets for its own lifetime only.
+    """
+    with _sockets_enabled():
+        server = LocalHttpServer(routes)
+        server.start()
+        try:
+            yield server
+        finally:
+            server.stop()
+
+
+@contextmanager
+def _sockets_enabled() -> Iterator[None]:
+    """Temporarily lift the ``pytest-socket`` block for a loopback server.
+
+    ``pytest_socket.enable_socket``/``disable_socket`` are the same switches its
+    fixtures use; calling them directly keeps this helper usable from ordinary
+    code, not only from a test function.
+    """
     try:
-        yield server
+        from pytest_socket import disable_socket, enable_socket
+    except ImportError:  # pragma: no cover - the plugin is a dev dependency
+        yield
+        return
+    enable_socket()
+    try:
+        yield
     finally:
-        server.stop()
+        disable_socket(allow_unix_socket=True)

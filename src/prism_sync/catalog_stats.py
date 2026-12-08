@@ -11,8 +11,10 @@ from collections.abc import Iterable
 from .models import CatalogAsset
 from .selection import Selection, TypeStat
 
+__all__ = ["build_type_stats"]
 
-def _build_type_stats(
+
+def build_type_stats(
     assets: Iterable[CatalogAsset],
     selection: Selection,
 ) -> list[TypeStat]:

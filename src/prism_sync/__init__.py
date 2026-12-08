@@ -14,6 +14,7 @@ from .catalog_client import (
     load_catalog,
     sanitize_relative,
 )
+from .catalog_stats import build_type_stats
 from .constants import DEFAULT_BASE_URL, DEFAULT_GRPC_TARGET
 from .crc import ascii_bytes, crc64, root_label_crc
 from .downloader import (
@@ -120,6 +121,7 @@ __all__ = [
     "__version__",
     "ascii_bytes",
     "build_asset_url",
+    "build_type_stats",
     "catalog_entry_to_asset",
     "catalog_fingerprint",
     "check_version",

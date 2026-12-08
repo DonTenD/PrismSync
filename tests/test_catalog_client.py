@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -497,8 +498,16 @@ class TestWriteCatalogCache:
         original_mkstemp = tempfile.mkstemp
         temp_files = []
 
-        def mock_mkstemp(*args, **kwargs):
-            fd, name = original_mkstemp(*args, **kwargs)
+        def mock_mkstemp(
+            *,
+            suffix: str | None = None,
+            prefix: str | None = None,
+            dir: str | None = None,
+            text: bool = False,
+        ) -> tuple[int, str]:
+            fd, name = original_mkstemp(
+                suffix=suffix, prefix=prefix, dir=dir, text=False
+            )
             temp_files.append(name)
             return fd, name
 
@@ -563,7 +572,7 @@ class TestWriteCatalogCache:
         original_write_bytes = Path.write_bytes
         cache_tmp_path = cache_path.with_name(cache_path.name + ".tmp")
 
-        def failing_write_bytes(self, data):
+        def failing_write_bytes(self: Path, data: bytes) -> int:
             if str(self) in (str(cache_path), str(cache_tmp_path)):
                 raise OSError("Mocked write failure")
             return original_write_bytes(self, data)
@@ -592,7 +601,7 @@ class TestWriteCatalogCache:
         headers = httpx.Headers({})
 
         # Mock _write_json_atomic to raise OSError
-        def mock_write_json_atomic(path, value):
+        def mock_write_json_atomic(path: str | os.PathLike[str], value: object) -> None:
             raise OSError("Mocked metadata write failure")
 
         monkeypatch.setattr(
@@ -650,7 +659,7 @@ class TestWriteCatalogCache:
         # Mock Path.write_bytes to raise OSError
         original_write_bytes = Path.write_bytes
 
-        def mock_write_bytes(self, data):
+        def mock_write_bytes(self: Path, data: bytes) -> int:
             if str(self) == str(cache_path):
                 raise OSError("Mocked write failure")
             return original_write_bytes(self, data)
@@ -678,7 +687,9 @@ class TestWriteCatalogCache:
 
         original_replace = os_module.replace
 
-        def mock_replace(src, dst):
+        def mock_replace(
+            src: str | os.PathLike[str], dst: str | os.PathLike[str]
+        ) -> None:
             if str(dst) == str(target):
                 raise OSError("Mocked replace failure")
             return original_replace(src, dst)
@@ -708,12 +719,16 @@ class TestWriteCatalogCache:
         original_replace = os_module.replace
         original_unlink = os_module.unlink
 
-        def mock_replace(src, dst):
+        def mock_replace(
+            src: str | os.PathLike[str], dst: str | os.PathLike[str]
+        ) -> None:
             if str(dst) == str(target):
                 raise OSError("Original replace failure")
             return original_replace(src, dst)
 
-        def mock_unlink(path):
+        def mock_unlink(
+            path: str | os.PathLike[str], *args: object, **kwargs: object
+        ) -> None:
             if ".tmp" in str(path):
                 raise OSError("Cleanup unlink failure")
             return original_unlink(path)
@@ -743,7 +758,7 @@ class TestWriteCatalogCache:
         original_meta = meta_path.read_text(encoding="utf-8")
 
         # Mock _write_json_atomic to fail
-        def mock_write_json_atomic(path, value):
+        def mock_write_json_atomic(path: str | os.PathLike[str], value: object) -> None:
             raise OSError("Mocked metadata write failure")
 
         monkeypatch.setattr(
@@ -776,7 +791,7 @@ class TestWriteCatalogCache:
         original_write_bytes = Path.write_bytes
         cache_tmp_path = cache_path.with_name(cache_path.name + ".tmp")
 
-        def failing_write_bytes(self, data):
+        def failing_write_bytes(self: Path, data: bytes) -> int:
             if str(self) in (str(cache_path), str(cache_tmp_path)):
                 raise OSError("Mocked write failure")
             return original_write_bytes(self, data)

@@ -26,6 +26,7 @@ from pathlib import Path
 import grpc
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+from ._fsutil import write_json_atomic
 from .constants import DEFAULT_GRPC_TARGET
 from .manifest import decode_full_version
 from .models import LocalVersion, VersionCheck, VersionProfile
@@ -46,16 +47,20 @@ __all__ = [
 LOGGER = logging.getLogger(__name__)
 
 
-def _write_json_atomic(
-    path: str | Path, value: object, *, pretty: bool = False
-) -> None:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if pretty:
-        text = json.dumps(value, ensure_ascii=False, indent=2)
-    else:
-        text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    target.write_text(text + "\n", encoding="utf-8")
+def _write_json_atomic(path: str | Path, value: object) -> None:
+    """Write ``value`` as JSON through a temporary file and ``os.replace``.
+
+    A profile document or version marker is small, so the whole payload is
+    serialised in memory and handed to :func:`~prism_sync._fsutil.write_json_atomic`.
+    That keeps the file from ever being observed half written, which matters
+    because an interrupted ``save_profiles`` would otherwise truncate a
+    document the user cannot easily rebuild.
+
+    Args:
+        path: Destination file.
+        value: JSON-serialisable payload.
+    """
+    write_json_atomic(Path(path), value)
 
 
 METHOD_PATH = "/api.GameService/GetVersion"
@@ -72,7 +77,8 @@ MAX_PROFILE_BYTES = 1_000_000
 
 VERSION_HASH_HINT = (
     "The game version/version hash may be stale. Update version_profiles.json "
-    "or run: prism-auto profile set <game-version> --version-hash <hash>"
+    "or run: prism-sync profile add --profile version_profiles.json "
+    "--game-version <version> --version-hash <hash>"
 )
 
 
@@ -269,8 +275,13 @@ def _profile_from_dict(name: str, data: object) -> VersionProfile:
     )
 
 
+CONFIG_DIR_NAME = "prism-sync"
+#: Directory used by releases before the rename; read-only fallback.
+LEGACY_CONFIG_DIR_NAME = "prism-auto"
+
+
 def user_config_dir() -> Path:
-    """Return the per-user configuration directory for prism-auto."""
+    """Return the per-user configuration directory for prism-sync."""
     if os.name == "nt":
         base = os.environ.get("APPDATA")
         root = Path(base) if base else Path.home() / "AppData" / "Roaming"
@@ -279,7 +290,7 @@ def user_config_dir() -> Path:
     else:
         base = os.environ.get("XDG_CONFIG_HOME")
         root = Path(base) if base else Path.home() / ".config"
-    return root / "prism-auto"
+    return root / CONFIG_DIR_NAME
 
 
 def project_root() -> Path:
@@ -295,20 +306,23 @@ def resolve_profiles_path(
 
     An explicit *path* always wins.  Otherwise ``./version_profiles.json``,
     the project root and the user config directory are checked in that order.
-    When no file exists, the user config path is returned (and used by
-    ``profile set`` unless ``--profiles-file`` is given).
+    The pre-rename ``prism-auto`` directory is consulted last so machines that
+    used an older release keep working.  When no file exists, the user config
+    path is returned (and used by ``profile add`` unless ``--profile`` is given).
     """
     if path is not None:
         return Path(path)
+    config = user_config_dir()
     candidates = [
         Path.cwd() / "version_profiles.json",
         project_root() / "version_profiles.json",
-        user_config_dir() / "version_profiles.json",
+        config / "version_profiles.json",
+        config.parent / LEGACY_CONFIG_DIR_NAME / "version_profiles.json",
     ]
     for candidate in candidates:
         if candidate.is_file():
             return candidate
-    return candidates[-1]
+    return config / "version_profiles.json"
 
 
 def parse_profiles(
@@ -480,11 +494,7 @@ def save_profiles(
         raise VersionError("cannot save an empty profile set")
     if default_name not in profiles:
         default_name = next(iter(profiles))
-    _write_json_atomic(
-        path,
-        profiles_to_dict(profiles, default_name),
-        pretty=True,
-    )
+    write_json_atomic(Path(path), profiles_to_dict(profiles, default_name))
 
 
 def apply_overrides(
@@ -538,7 +548,7 @@ def write_local_version(
     selection: dict[str, object] | None = None,
 ) -> None:
     """Write the local version marker to the output directory."""
-    _write_json_atomic(
+    write_json_atomic(
         Path(output) / VERSION_MARKER_NAME,
         {
             "gameVersion": game_version,

@@ -149,6 +149,7 @@ def build_chain(depth: int) -> tuple[dict[str, list[CatalogEntry]], str]:
         else:
             table[manifest_of(previous).real_name()] = [current]
         previous = current
+    assert previous is not None  # depth >= 1 always leaves one entry
     table[manifest_of(previous).real_name()] = []
     return table, previous.label
 

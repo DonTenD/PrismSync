@@ -28,6 +28,12 @@ BOM = bytes((0xEF, 0xBB, 0xBF))
 #: Longest stderr excerpt carried into an exception message.
 _STDERR_EXCERPT = 500
 
+#: The extractor prints one small JSON object; anything larger is refused
+#: before it is decoded, so a misbehaving tool cannot exhaust memory.
+#: ``capture_output=True`` reads the whole pipe, so the length is checked
+#: immediately after the call returns.
+MAX_EXTRACTOR_OUTPUT_BYTES = 4 * 1024 * 1024
+
 
 class ExtractorUnavailable(RuntimeError):
     """The extractor could not be run, timed out, or exited with an error."""
@@ -159,6 +165,26 @@ def _validate(payload: object) -> AndroidHashResult:
     )
 
 
+def _check_output_size(raw: bytes | None, stream: str) -> None:
+    """Refuse an extractor capture that is larger than any valid answer.
+
+    Args:
+        raw: Captured bytes, possibly ``None``.
+        stream: ``"stdout"`` or ``"stderr"``, used in the message.
+
+    Raises:
+        ExtractorInconclusive: If the capture exceeds
+            :data:`MAX_EXTRACTOR_OUTPUT_BYTES`.
+    """
+    if raw is None:
+        return
+    if len(raw) > MAX_EXTRACTOR_OUTPUT_BYTES:
+        raise ExtractorInconclusive(
+            f"extractor {stream} is too large: {len(raw)} bytes "
+            f"(limit {MAX_EXTRACTOR_OUTPUT_BYTES})"
+        )
+
+
 def extract_android_version_hash(
     command: Sequence[str],
     *,
@@ -213,6 +239,8 @@ def extract_android_version_hash(
             f"cannot start extractor {command[0]}: {exc}"
         ) from exc
 
+    _check_output_size(completed.stdout, "stdout")
+    _check_output_size(completed.stderr, "stderr")
     stdout = _decode(completed.stdout)
     stderr = _decode(completed.stderr)
 

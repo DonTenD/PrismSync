@@ -1,8 +1,7 @@
-"""Tests for ``prism-sync profile import-device``.
-
-Every case mocks the extractor; none of these is a real device test.
-"""
-
+# mypy cannot follow the module-level monkeypatching the CLI tests rely on:
+# they replace attributes on ``prism_sync.cli`` (and read objects back out
+# of recording closures), which mypy sees as ``object``/missing attributes.
+# pyright: reportGeneralTypeIssues=false, reportAttributeAccessIssue=false
 from __future__ import annotations
 
 import io
@@ -20,6 +19,8 @@ from prism_sync.hosttools import (
     ExtractorUnavailable,
 )
 from prism_sync.version import VersionError
+
+from .helpers.outcomes import up_to_date_outcome
 
 HASH = "d157435ece8674102c7fbd4867ce593e26cc5d22"
 OTHER_HASH = "0123456789abcdef0123456789abcdef01234567"
@@ -568,22 +569,10 @@ class TestSyncIsIndependent:
 
         monkeypatch.setattr(cli_module, "HttpClient", _Client)
 
-        from prism_sync.sync import SyncOutcome
-
         monkeypatch.setattr(
             cli_module,
             "sync_if_needed",
-            lambda *a, **k: SyncOutcome(
-                result=None,
-                downloaded=0,
-                skipped=0,
-                failed=0,
-                resumed=0,
-                catalogs=0,
-                assets=0,
-                pruned=0,
-                unchanged=True,
-            ),
+            lambda *a, **k: up_to_date_outcome(),
         )
 
         code = main(
