@@ -5,7 +5,7 @@
 - **Python 包名**：`prism_sync`
 - **CLI 命令**：`prism-sync`
 - **项目形态**：可独立使用的 Python 库 + 独立 CLI
-- **当前版本**：0.2.0
+- **当前版本**：0.3.0
 
 PrismSync 首先是一个 Python 库，其次才是 CLI 工具。两者共享同一套业务实现，
 不维护两套同步逻辑。
@@ -108,13 +108,25 @@ prism-sync sync --output ./assets --profile ./version_profiles.json
 完整的安装说明、Python 库用法、CLI 参数、Android 版本接入、退出码与真实环境
 验证数据，请见 **[使用指南（usage.md）](usage.md)**。
 
-变更历史见 [CHANGELOG](CHANGELOG.md)。
+| 文档 | 内容 |
+|---|---|
+| [usage.md](usage.md) | 用法、CLI 参数、退出码、实测数据 |
+| [CHANGELOG](CHANGELOG.md) | 已发布的变化 |
+| [AGENTS.md](AGENTS.md) | 开发规范与四项门禁 |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | 贡献流程与提交检查清单 |
+| [SECURITY.md](SECURITY.md) | 漏洞报告渠道与安全边界 |
+| [REVIEW_REPORT.md](REVIEW_REPORT.md) | 最近一次全量代码审查（问题分级） |
+| [docs/audits/](docs/audits/README.md) | 历史审计与复核文档索引 |
 
 ## 项目状态
 
-当前版本 **0.2.0**。Python 库与 `prism-sync` 命令行工具已能完成完整资源同步，
+当前版本 **0.3.0**。Python 库与 `prism-sync` 命令行工具已能完成完整资源同步，
 并提供只读诊断（`--check` / `--dry-run` / `--list-types`）与 Android 版本接入
 （`profile import-device`）。
+
+质量门禁：`ruff` / `ruff format` / `mypy --strict` / `pytest` 全部通过，
+测试覆盖率 88%（CI 要求 ≥ 85%），矩阵覆盖 Python 3.11–3.13 × Linux/macOS/Windows。
+测试默认禁用真实套接字，任何联网行为都会失败。
 
 尚未迁移：剪裁（`--prune`）、MasterData 与本地化。
 

@@ -823,12 +823,23 @@ prism-sync sync --list-types --output ./assets \
 ## 开发
 
 ```bash
-uv sync                                  # 同步环境
-uv run ruff check .                      # Lint
-uv run ruff format --check .             # 格式检查
-uv run mypy                              # 类型检查（strict）
-uv run python -m pytest                  # 测试
+uv sync                                   # 同步环境
+uv run ruff check src tests               # Lint
+uv run ruff format --check src tests      # 格式检查
+uv run mypy                               # 类型检查（strict，源码 + 测试）
+uv run pytest -q                          # 测试
+uv run pytest --cov                       # 测试 + 覆盖率（CI 要求 >= 85%）
 ```
 
+四项门禁在 CI（`.github/workflows/ci.yml`）中以完全相同的形式运行，
+矩阵覆盖 Python 3.11–3.13 与 Linux/macOS/Windows。
+
+测试默认以 `--disable-socket` 运行：任何用例一旦尝试真实联网即失败。
+唯一允许监听端口的入口是 `tests/helpers/local_http_server.py`，
+它只绑定 `127.0.0.1`。
+
 所有工具配置集中在 `pyproject.toml`，它是项目的唯一权威配置入口。
-开发规范见 [`AGENTS.md`](AGENTS.md)。
+开发规范见 [`AGENTS.md`](AGENTS.md)，参与流程见
+[`CONTRIBUTING.md`](CONTRIBUTING.md)，安全问题报告方式见
+[`SECURITY.md`](SECURITY.md)。历史上的审计与复核文档归档在
+[`docs/audits/`](docs/audits/README.md)。

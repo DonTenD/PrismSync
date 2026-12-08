@@ -3,7 +3,56 @@
 本文件记录 PrismSync 的显著变更。格式参考
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
-## [0.2.0] - 未发布
+## [0.3.0] - 未发布
+
+以「可验证的质量」为主题的版本：修复测试隔离缺陷、消除已知性能热点，
+并把门禁真正跑起来。详细问题分级与修复状态见
+[`REVIEW_REPORT.md`](REVIEW_REPORT.md)。
+
+### 修复
+
+- **测试不再依赖本机真实数据**。此前交互菜单相关用例会读取仓库根目录的
+  `version_profiles.json` 与 `assets/`，在有真实同步数据的机器上失败，并且
+  会真实建立 gRPC 连接（日志可见服务端错误）。新增 `tests/conftest.py`
+  的 autouse fixture 把 CLI 默认路径与 `resolve_remote_version` 重定向到
+  临时目录与固定值。
+- **测试默认禁用网络**：`pytest` 以 `--disable-socket --allow-unix-socket`
+  运行，任何用例尝试真实联网即失败。本地集成服务器是唯一允许监听端口的
+  入口，且只绑定 `127.0.0.1`。
+- `version_profiles.json` / 版本标记改为真正的原子写入（`mkstemp` +
+  `os.replace`）。此前写入中断会截断用户的 profile 文档。
+- 版本哈希过期时的提示由不存在的 `prism-auto profile set` 改为实际命令
+  `prism-sync profile add`。
+- `--dry-run` 文档措辞与实现一致（Catalog 缓存只读不写）。
+
+### 性能
+
+- **同步状态快照改为流式写入**。大快照（当前实测约 63 MB / 195k 条）只
+  重新序列化元数据，`files` 块直接从旧文件分段复制。实测 2.70 s → 1.14 s
+  （Windows，降 58%），峰值内存明显下降。
+- **`--force` 不再触发任何文件系统 `stat`**；其余情况每个资源恰好一次
+  `stat`（此前 `exists()` + `is_file()` + `stat()` 共三次）。
+- 下载调度改为有界窗口（`2 × jobs` 个 Future），不再为 195k 个资源一次性
+  提交任务。
+- 状态文件不再重复存储与 ETag 相同的 MD5，每个条目约少 45 字节。
+
+### 安全
+
+- 外部提取器的 stdout/stderr 增加 4 MiB 上限，避免异常工具耗尽内存。
+
+### 内部
+
+- `Console` 与退出码移至 `prism_sync._console`（`prism_sync.cli` 继续
+  重新导出，保持兼容）。
+- `catalog_stats._build_type_stats` 提升为公开的 `build_type_stats` 并纳入顶层 API。
+- `user_config_dir()` 改名为 `prism-sync` 目录，仍会读取旧 `prism-auto` 目录。
+- 补齐 `GetVersion` gRPC 链路与 HTTP 重试/退避的单测。
+- 接入 `pytest-cov`（覆盖率 88%，CI 要求 ≥ 85%）与 GitHub Actions
+  （Python 3.11–3.14 × Linux/macOS/Windows）。
+- 新增 `AGENTS.md`、`CONTRIBUTING.md`、`SECURITY.md`；过程性审计文档
+  归档至 `docs/audits/`。
+
+## [0.2.0] - 2026-11-23
 
 在 `0.1.0` 的同步内核之上补齐只读诊断与 Android 版本接入能力。
 本版本新增的能力全部复用既有下载与校验实现，未引入新的依赖。
@@ -75,7 +124,7 @@
 - 高于 `--jobs 4` 的并发在超大规模下的表现。
 - 其他游戏版本或不同 Catalog 布局。
 
-## [0.1.0] - 未发布
+## [0.1.0] - 2026-11-21
 
 首个版本。Python 库与 `prism-sync` 命令行工具同时提供，两者共享同一套业务实现。
 
