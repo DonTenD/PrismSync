@@ -4,20 +4,40 @@ on:
   push:
   workflow_dispatch:
 
+# Same env as ci.yml
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  UV_FROZEN: "1"
+
 jobs:
-  with-coverage:
+  mirror:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12"]
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
-          python-version: "3.12"
-      - run: uv sync --frozen --python 3.12
-      - name: Exactly what CI runs
+          python-version: ${{ matrix.python }}
+      - name: Verify lockfile is current
+        run: uv lock --check
+      - name: Sync dependencies
+        run: uv sync --frozen --python ${{ matrix.python }}
+      - name: Lint
+        run: uv run ruff check src tests
+      - name: Format
+        run: uv run ruff format --check src tests
+      - name: Type check
+        run: uv run mypy
+      - name: Tests with coverage
         if: always()
         run: |
           uv run pytest \
             --cov=src/prism_sync \
             --cov-report=term-missing \
             --cov-report=xml \
-            --cov-fail-under=85 2>&1 | tail -60
+            --cov-fail-under=85 2>&1 | tail -50
