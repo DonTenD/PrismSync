@@ -215,6 +215,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="re-check assets whose transformed size cannot be derived",
     )
+    sync.add_argument(
+        "--deep",
+        action="store_true",
+        help=(
+            "re-hash existing files with SHA-256 to detect corruption that "
+            "keeps the file size unchanged; also forces a sync when the "
+            "version already matches"
+        ),
+    )
     noise = sync.add_mutually_exclusive_group()
     noise.add_argument(
         "--quiet",
@@ -907,6 +916,7 @@ def run_dry_run(
     selection: Selection | None = None,
     force: bool = False,
     verify: bool = False,
+    deep: bool = False,
     resource_version: str | None = None,
     connection: ConnectionOptions | None = None,
 ) -> int:
@@ -950,6 +960,7 @@ def run_dry_run(
                 client,
                 force=force,
                 verify=verify,
+                deep=deep,
                 previous_entries=previous,
             )
             plan = build_sync_plan(
@@ -1723,6 +1734,7 @@ def run_sync(
     jobs: int | None = None,
     force: bool = False,
     verify: bool = False,
+    deep: bool = False,
     resource_version: str | None = None,
     connection: ConnectionOptions | None = None,
 ) -> int:
@@ -1740,6 +1752,8 @@ def run_sync(
         jobs: Concurrent downloads; ``None`` keeps the library default.
         force: Re-download assets whose local file looks valid.
         verify: Re-check assets whose transformed size cannot be derived.
+        deep: Re-hash existing files with SHA-256, so a corrupted file whose
+            size is unchanged is detected and downloaded again.
         resource_version: Use this version directly and skip the gRPC lookup.
         connection: HTTP and gRPC overrides; ``None`` keeps the defaults.
 
@@ -1781,6 +1795,7 @@ def run_sync(
                 "selection": selection,
                 "force": force,
                 "verify": verify,
+                "deep": deep,
                 "on_progress": console.progress,
             }
             if jobs is not None:
@@ -1968,6 +1983,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 selection=selection,
                 force=args.force,
                 verify=args.verify,
+                deep=args.deep,
                 resource_version=args.resource_version,
                 connection=connection,
             )
@@ -2000,6 +2016,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             jobs=args.jobs,
             force=args.force,
             verify=args.verify,
+            deep=args.deep,
             resource_version=args.resource_version,
             connection=connection,
         )

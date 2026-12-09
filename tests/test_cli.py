@@ -122,6 +122,7 @@ def _patch_sync(
         recorded["selection"] = kwargs.get("selection")
         recorded["force"] = kwargs.get("force")
         recorded["verify"] = kwargs.get("verify")
+        recorded["deep"] = kwargs.get("deep")
         if "jobs" in kwargs:
             recorded["jobs"] = kwargs["jobs"]
         if captured is not None:
@@ -1013,7 +1014,7 @@ class TestFullSyncGuard:
 
 
 class TestOptionForwarding:
-    """``--jobs``/``--force``/``--verify`` reach the library unchanged."""
+    """``--jobs``/``--force``/``--verify``/``--deep`` reach the library unchanged."""
 
     def test_selection_is_forwarded(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1066,12 +1067,14 @@ class TestOptionForwarding:
                 "3",
                 "--force",
                 "--verify",
+                "--deep",
             ]
         )
 
         assert recorded["jobs"] == 3
         assert recorded["force"] is True
         assert recorded["verify"] is True
+        assert recorded["deep"] is True
 
     def test_defaults_are_not_overridden(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1095,6 +1098,7 @@ class TestOptionForwarding:
         assert "jobs" not in recorded
         assert recorded["force"] is False
         assert recorded["verify"] is False
+        assert recorded["deep"] is False
 
     @pytest.mark.parametrize("jobs", [0, -1, 17, 99])
     def test_jobs_out_of_range_is_usage_error(

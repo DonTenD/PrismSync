@@ -478,3 +478,53 @@ def test_served_catalog_roundtrips_through_parser(tmp_path: Path) -> None:
     assert parsed[0].label == "only"
     assert parsed[0].size == 4
     assert hashlib.sha256(blob).hexdigest()  # non-empty fixture
+
+
+class TestDeepDetection:
+    """``deep`` must detect corruption that leaves the size unchanged.
+
+    This is what ``--deep`` exposes on the CLI.  Without it the only signal is
+    the recorded size, so a file overwritten in place at the same length looks
+    valid forever.
+    """
+
+    def test_corrupted_file_is_redownloaded(self, tmp_path: Path) -> None:
+        tree = Tree()
+        version, routes = tree.build()
+        output = tmp_path / "out"
+
+        with serve(routes) as server:
+            _run(server, output, version)
+
+            # Pick a downloaded asset, not the marker or the snapshot.
+            target = next(p for p in (output / "root").rglob("*") if p.is_file())
+            original = target.read_bytes()
+            target.write_bytes(b"X" * len(original))
+            assert target.read_bytes() != original
+
+            # Without deep the same-size file is trusted.
+            shallow = _run(server, output, version)
+            assert shallow.result is None, "a same-size file must look up to date"
+            assert target.read_bytes() != original
+
+            repaired = _run(server, output, version, deep=True)
+
+        assert repaired.result is not None
+        assert repaired.result.downloaded >= 1
+        assert target.read_bytes() == original, "deep must restore the content"
+
+    def test_intact_files_are_not_redownloaded(self, tmp_path: Path) -> None:
+        """``deep`` re-hashes but must not re-download healthy files."""
+        tree = Tree()
+        version, routes = tree.build()
+        output = tmp_path / "out"
+
+        with serve(routes) as server:
+            _run(server, output, version)
+            server.clear()
+
+            result = _run(server, output, version, deep=True)
+
+        assert result.result is not None
+        assert result.result.downloaded == 0
+        assert result.result.skipped == 3
