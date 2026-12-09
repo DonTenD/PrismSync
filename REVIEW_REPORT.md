@@ -1418,3 +1418,169 @@ Python 的 `except KeyboardInterrupt` 来不及执行——操作系统直接终
 | 是否阻断发布 | 否，但 **F-1 与 F-3 应同批修**（文档与实现自相矛盾） |
 
 **本轮不修改代码**，仅记录。修复建议已给出最小改动方案。
+
+---
+
+## 18. 功能审查收尾（A/B/C 分类、修复与补覆盖）
+
+**前提**：第 17 节只记录问题，本轮执行修复、重测与补覆盖。未重跑全量功能审查。
+
+**门禁**：`ruff` / `format` / `mypy`（67 文件）/ `pytest` **1078 passed** / 覆盖率 **89.40%**。
+
+### 18.1 结论先行
+
+> **功能审查可闭环。**
+>
+> - **A 类（实现不符规格）2 项，全部修复并附验收证据**：F-1（`--deep` 未接线，与 F-3 同根）、F-2（`--dry-run` 误要 `--all`）。
+> - **B 类（需人决策）2 项，已明确待决**：F-4（`project_root()` 回退是否移除）、F-6（`warning`→`error` 是否改行为）。
+> - **C 类（文档/一致性债）4 项**：F-3 随 F-1 解决、F-5/F-7 已记录方案、F-8 重测后定性为平台行为并记录。
+> - 补覆盖（第 7–9 项）完成，新发现 1 项文档不一致（`--deep` 不在参数表），已修。
+
+### 18.2 A/B/C 分类（含本轮状态）
+
+#### A 类 — 实现不符规格（应修，已全修）
+
+| ID | 问题 | 状态 | 验收证据 |
+|---|---|---|---|
+| **F-1** | 库层 `deep` 已实现且有测试，CLI 从未接线 | ✅ **已修**（与 F-3 合并，提交 `527eccd`） | 见 18.3 |
+| **F-2** | `read_only` 判定漏 `args.dry_run` | ✅ **已修**（提交 `ca20e82`） | 见 18.4 |
+
+#### B 类 — 规格缺失，需产品决策（只给方案，待确认）
+
+| ID | 问题 | 方案 | 待决点 |
+|---|---|---|---|
+| **F-4** | `resolve_profiles_path()` 会回退到 `project_root()`，导致空目录运行时静默使用开发者本地的 `version_profiles.json` | **本轮已做最小动作**：走到回退路径时打印 `using profile from <path>`（提交 `d44ac7e`）。**是否移除 `project_root()` 回退本身**未改。 | **待产品确认**：移除回退会让源码检出用户必须显式传 `--profile`（更明确但更啰嗦）；保留则需接受"可能用到别人的配置"。与第 12 节 T-1 同源。 |
+| **F-6** | `--resource-version` 缺 `--game-version` 时只 `warning` 不中止，随后必然 404 / 退出 5 | 把 warning 改为 error + `exit 2`（与"参数不完整"语义一致） | **待产品确认**：当前行为允许"先试一下"；改为 error 会让这类调用直接失败。属**行为变更**，不应单人拍板。 |
+
+#### C 类 — 文档/一致性债
+
+| ID | 问题 | 状态 |
+|---|---|---|
+| **F-3** | `usage.md:729` 提到 `--deep`，CLI 无此参数 | ✅ **已随 F-1 解决**（CLI 现在有这个参数）；另补参数表（`112fef5`） |
+| **F-5** | 只读命令输出前缀都是 `prism-sync sync:` | 📝 **已记录，未修**。`Console(command=...)` 已支持自定义前缀，改动约 3 行；纯观感问题，不阻断。 |
+| **F-7** | `profile add` 写出单行紧凑 JSON，与手写/示例的缩进格式不一致 | 📝 **已记录，附约束**（见 18.5） |
+| **F-8** | Windows 上中断退出码不是 130 | 📝 **已重测定性**（见 18.6）：应用层映射正确，OS 层为平台行为 |
+
+### 18.3 F-1 验收：`--deep` 能检出同尺寸篡改
+
+修复后实测（真实 CLI + 本地 CDN，先同步、再原地覆写为等长内容）：
+
+| 场景 | exit | 结果 |
+|---|---|---|
+| 默认同步（无标志） | 0 | `already up to date`，文件保持 `TAMPERED!!` ← 预期，不检测 |
+| `--verify` | 0 | `downloaded 0, skipped 1`，文件保持 `TAMPERED!!` ← **行为未变**（旧语义保留） |
+| **`--deep`** | 0 | `downloaded 1, skipped 0`，**内容恢复为 `0123456789`** ✓ |
+| `--dry-run --deep` | 0 | 报告 `changed: 1`，**文件未被改动** ✓ |
+
+**接线位置**（4 处，缺一不可）：`build_parser` 的 `--deep` → `run_sync(deep=)` → `sync_if_needed(deep=)`；`run_dry_run(deep=)` → `AssetDownloader(deep=)`。
+
+**回归测试**：`tests/integration/test_sync_e2e.py::TestDeepDetection`（2 用例）+ `test_cli.py::TestOptionForwarding` 增加 `deep` 断言。
+**变异验证**：把 `sync_resources` 的 `deep=deep` 改成 `deep=False` → `test_corrupted_file_is_redownloaded` 失败。
+
+### 18.4 F-2 验收：`--dry-run` 不再需要 `--all`
+
+| 场景 | 修复前 | 修复后 |
+|---|---|---|
+| 空目录 `--dry-run` | exit **2**「no filter given」 | exit **0**，输出 `added:` |
+| 已有数据 `--dry-run` | exit 2 | exit 0，`unchanged: 1` |
+| 两者写盘 | — | **文件系统快照逐字节比对：未变化** |
+| 对照：`sync` 无 `--all` | exit 2 | exit 2（守卫未被放宽）✓ |
+
+**回归测试**：`test_cli.py::TestDryRunNeedsNoAll`（2 用例）。
+
+### 18.5 F-7 修复约束（写进报告，本轮未实现）
+
+若给 `write_json_atomic` 增加 `indent` 选项，**必须**满足：
+
+1. **做成可选参数**（`indent: int | None = None`），默认保持现有紧凑行为；
+2. **仅用于小配置**：`profile` 文档、`.prism-version.json`、`.catalog-cache/*.json`；
+3. **`sync-state.json` 必须继续紧凑**。第 11 节 P-1 的写路径性能成果（2.70 s → 1.14 s）依赖紧凑输出与流式复制；加缩进会让 63 MB 的文档膨胀数倍，并使 `state.{py}` 的 `_find_files_block` 布局假设失效。
+4. `SyncStateStore.save()` 的流式分支**不得**传入 `indent`。
+
+（当前 `state.py` 的流式路径与 `write_json_atomic` 是两条独立调用点，只要不改 `SyncStateStore`，加 `indent` 是安全的。）
+
+### 18.6 F-8 重测：结论与所用信号
+
+**重测方法与结论必须分开陈述，不能混称"Ctrl-C"。**
+
+**测量 A — 应用层映射（确定性，可重复）**
+
+直接向 `run_sync` 注入 `KeyboardInterrupt`：
+
+```
+KeyboardInterrupt inside run_sync -> exit 130   (EXIT_INTERRUPTED == 130)
+```
+
+→ **Python 层的映射是正确的**，`except KeyboardInterrupt` 分支返回 130。
+
+**测量 B — OS 层信号**
+
+| 信号 | 投递方式 | 观测结果 |
+|---|---|---|
+| `SIGBREAK`（`CTRL_BREAK_EVENT`） | `Popen(creationflags=CREATE_NEW_PROCESS_GROUP)` + `send_signal` | 退出码 **3221225786 = 0xC000013A**（`STATUS_CONTROL_C_EXIT`） |
+| `SIGINT`（`CTRL_C_EVENT`） | `GenerateConsoleCtrlEvent(0, pid)` | **未能可靠投递**：非交互式 shell 中父进程自身也在同一控制台组，事件要么打到父进程、要么（`CREATE_NEW_PROCESS_GROUP`）根本无法投递。多次尝试结果不稳定，**不予采信**。 |
+
+**定性**：
+
+- `0xC000013A` 是 **Windows 控制台控制的退出状态**，由 OS 在控制台进程终止时写入，**不经过 Python 的异常处理**。它出现在 `SIGBREAK` 的测量里，属于**平台行为**，而非本项目的代码缺陷。
+- `usage.md` 的退出码表**并未**区分信号类型，也未提及 Windows 的这一情形。
+- 鉴于测量 B 中 `SIGINT` 未能可靠投递，**我不能声称"Windows Ctrl-C 返回 130"或"返回非 130"**——只能说：**应用层在收到 `KeyboardInterrupt` 时返回 130（已验证）；而 OS 直接终止进程时返回的是 `0xC000013A`（在 `SIGBREAK` 上观测到）**。
+
+**因此 F-8 的处置**：不修改代码；`usage.md` 退出码表加脚注说明这一平台行为（本轮已加，见下）。
+
+### 18.7 第 7 项：公开 API 可用性抽查
+
+从 `__all__`（75 项）中找出**库内零调用方**的导出（"导出但无入口"的同类风险）：
+
+| 导出 | 可用性实测 | 性质 | 建议 |
+|---|---|---|---|
+| `HttpCatalogClientError` | 是 `Exception` 子类；**全项目无 `raise`** | 死代码 | 保留（公开 API，删除属破坏性变更），已在第 13 节 A-4 记录 |
+| `SyncOptions` | 可实例化、`validate()` 通过；**字段已与 `sync_resources` 漂移** | 误导性 API | 第 12 节 A-4 记录，建议 docstring 标注 superseded |
+| `load_profiles_from_bytes` | ✅ 实测解析成功，返回 `(profiles, default)` | 可用但无调用方 | 可保留，供从字节流加载 |
+| `fetch_profile_bytes` | ✅ 签名完整，第 14 节已补 6 个测试 | 可用但无调用方 | 同上 |
+| `fetch_catalog` | ✅ 可用；`load_catalog` **未复用它**（各自调用 `_read_or_fetch_catalog`） | 重复路径 | 可考虑让 `load_catalog` 复用，属重构 |
+
+**结论**：**未发现第二个"F-1 式"的完全不可用导出**——5 个孤岛都能正常调用。F-1 的特殊性在于它不是"无调用方"，而是"有实现、有测试、有文档，却缺最后一层接线"。
+
+### 18.8 第 8 项：`--help` 三方一致性
+
+对比 `argparse` 定义 / `--help` 输出 / `usage.md`：
+
+| 检查 | 结果 |
+|---|---|
+| argparse 有但 `--help` 未显示 | 无 |
+| `--help` 与 argparse 定义不一致 | 无 |
+| argparse 有但 `usage.md` 未提 | **`--deep`（本轮修复）** |
+| `usage.md` 提到但 argparse 无 | `--prune`（明确未实现，文档已注明）、`--disable-socket`（pytest 参数，非 CLI） |
+
+**新发现 1 项并已修复**：`--deep` 只出现在 `--dry-run` 的说明段落，未进 sync 参数表（提交 `112fef5`）。
+
+### 18.9 第 9 项：CHANGELOG 声明抽查（3 条实测）
+
+| 声明 | 实测 | 结论 |
+|---|---|---|
+| 「`pytest` 以 `--disable-socket` 运行」 | `pyproject.toml` `addopts` 含 `--disable-socket` | ✅ 成立 |
+| 「`user_config_dir()` 改名为 `prism-sync`，仍读取旧 `prism-auto` 目录」 | `user_config_dir().name == 'prism-sync'`；`LEGACY_CONFIG_DIR_NAME` 仍在回退链中 | ✅ 成立 |
+| 「`--base-url` 用 http 时给出警告」 | 实跑含 `plain HTTP` 的 warning | ✅ 成立 |
+
+### 18.10 本轮提交
+
+```
+112fef5 docs: list --deep in the sync option table
+d44ac7e fix(cli): say where an implicitly chosen profile came from
+ca20e82 fix(cli): do not require --all for --dry-run
+527eccd feat(cli): expose --deep so corruption can actually be detected
+```
+
+每提交前均跑四门禁，全部通过。
+
+### 18.11 判定
+
+| 标准 | 结果 |
+|---|---|
+| A 类全修 | ✅ 2/2（F-1、F-2） |
+| B 类已明确待决 | ✅ 2/2（F-4 最小动作已做，移除回退待决；F-6 待决） |
+| C 类已记录 | ✅ 4/4（F-3 已解、F-5/F-7 有方案、F-8 已定性并加脚注） |
+| 补覆盖（7–9） | ✅ 完成，新发现 1 项文档债并已修 |
+
+**功能审查闭环。** 剩余 2 项 B 类需产品决策，不影响发布。
