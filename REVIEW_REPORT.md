@@ -1244,3 +1244,177 @@ d4885a3 fix(tests): stop faking os.name, which only worked on Windows
 
 - **任何用 `monkeypatch` 伪造 `os.name` / `sys.platform` / `Path.home()` 的测试**——这类测试在作者平台上必然通过，只能靠多 OS CI 发现；
 - **任何 `cmd | tail` 形式的 CI 步骤**——必须 `set -o pipefail`，否则退出码被吞。
+
+---
+
+## 17. 功能审查（正确性 / 用户可用性）
+
+**方法**：不使用现有测试，而是**以用户身份实际执行**——本地搭建 CDN（`tests/helpers`）、驱动真实 CLI 可执行文件、中断进程、篡改文件、制造错误输入。前三轮审查看的是"代码对不对"，本轮看的是"用起来对不对"。
+
+### 17.1 结论先行
+
+> **功能基本可用，但有 8 项用户可见的缺陷**，其中 3 项会让用户得到**错误结论**而不是错误提示：
+>
+> - `--verify` 静默跳过、无法发现篡改（🔴 P1）
+> - `--dry-run` 被要求 `--all`，与"只读"定位矛盾（🟠 P2）
+> - 文档承诺的 `--deep` 在 CLI 中不存在（🟠 P2）
+>
+> 核心下载链路（增量识别、续传、原子写入、校验、只读不写）**经实测全部正确**。
+
+### 17.2 实测通过的功能（已验证，无需再测）
+
+用真实 CLI + 本地 CDN 跑通以下场景：
+
+| 场景 | 结果 | 证据 |
+|---|---|---|
+| 首次全量同步 | ✅ exit 0，`downloaded 2`，落盘 `root/a.json`、`root/b.bytes`、`sync-state.json`、`.prism-version.json` | 端到端 |
+| 重复同步（无变化） | ✅ exit 0，`already up to date`，**无任何 HTTP 请求** | 端到端 |
+| 增量识别 | ✅ v1→v2：`added 1 / changed 1 / unchanged 0 / removed 1`，实际下载 2 个 | 端到端 |
+| **续传** | ✅ Ctrl-Break 中断后保留 100 MB `.part.raw`，状态文件与版本标记**均未写入**；续传 `resumed 1, skipped 1` | 真实进程信号 |
+| 筛选 `--types` / `--max-size` | ✅ 精确命中 | 端到端 |
+| `--check` | ✅ 无网络、无写盘、exit 1 | 文件系统快照对比 |
+| `--list-types` | ✅ 按类型列出 count/bytes/selected | 端到端 |
+| 只读命令不写文件 | ✅ 三个命令前后文件系统**完全一致** | 快照对比 |
+| 退出码与文档 | ✅ 2/3/4/1 全部与 `usage.md` 表格一致 | 7 个用例 |
+| 错误提示质量 | ✅ 均指出具体字段与可用值 | 5 类错误输入 |
+| profile add 交互 | ✅ 生成合法文档，含全部默认字段 | 模拟 stdin |
+| 路径穿越防护 | ✅ 见第 13 节变异测试 | — |
+
+### 17.3 缺陷清单
+
+#### 🔴 F-1 — `--verify` 静默跳过，无法发现内容篡改
+
+**复现**（把已同步的文件内容改成 `TAMPERED!!`，大小不变）：
+
+```
+默认同步        → already up to date          （预期：不检测，合理）
+--verify       → downloaded 0, skipped 1      （预期：应重下，实际跳过）
+文件内容         → b'TAMPERED!!'               ← 未被修复
+--deep         → error: unrecognized arguments （CLI 无此参数）
+```
+
+**根因**：`verify` 的语义是"输出大小不可推导时重新下载"（`downloader.py:373`），与内容篡改无关；真正的内容校验由 `deep` 参数完成（`downloader.py:353`、`:369`），而 **CLI 从未暴露 `deep`**。
+
+**影响**：文档（`usage.md:729`）提到 `--deep` 做 SHA-256 比对，用户以为自己有内容校验手段，实际上 CLI 只有 `--verify`——一个**名字听起来像验证、实际不验证内容**的开关。
+
+**建议**（二选一）：
+```python
+# A. CLI 增加 --deep（库已支持，仅需接线）
+sync.add_argument("--deep", action="store_true",
+                  help="re-hash existing files with SHA-256 to detect corruption")
+# B. 若认为 --verify 应承担此职责，则修正其语义并在文档中说明
+```
+
+#### 🟠 F-2 — `--dry-run` 被要求 `--all`，与"只读"定位矛盾
+
+```
+--check       → exit 1  （无需 --all）
+--dry-run     → exit 2  "no filter given: this would synchronize the entire catalog..."
+--list-types  → exit 0  （无需 --all）
+```
+
+**根因**：`cli.py:1928`
+```python
+read_only = args.check or args.list_types      # ← 漏了 args.dry_run
+```
+
+而 `run_dry_run` 的 docstring 明确写着"No asset is downloaded, no state snapshot is written and the output directory is never created"。
+
+**影响**：用户想先看看"全量同步要下多少"，却被告知要加 `--all` 才能看——`--all` 在用户认知里是"我要全量下载"的确认键，用在只读命令上令人困惑。
+
+**修复**：一行，加入 `args.dry_run`。
+
+#### 🟠 F-3 — 文档承诺的 `--deep` 在 CLI 中不存在
+
+`usage.md:729`：
+
+> `--deep` 追加 **SHA-256** 比对；对于无法从 Catalog 推导输出大小的资源……
+
+实际 `grep -c '"--deep"' src/prism_sync/cli.py` → **0**。用户照文档敲会得到 `unrecognized arguments`。
+
+#### 🟠 F-4 — profile 缺失时静默回退到仓库根的配置文件
+
+在空目录执行 `sync --all`：
+
+```
+$ prism-sync sync --output ./out --all          # cwd=/tmp/fx，无任何 profile
+GetVersion attempt 1/3 gRPC error ... [V010003]missing or empty platform user ID
+exit=4
+```
+
+它**没有报"profile 文件缺失"**，而是用了 `resolve_profiles_path()` 的回退链（cwd → project_root → 用户配置目录）。在源码检出里，`project_root()` 命中了仓库自带的 `version_profiles.json`，于是用一种用户根本不知道的配置去连服务器。
+
+**影响**：
+- 源码检出用户：悄悄用了别人的版本哈希，排查困难
+- `pip install` 用户：回退到 `site-packages/../version_profiles.json`（不存在），得到误导性的 gRPC 错误而非"请先创建 profile"
+
+**建议**：`sync` 在发起网络请求前，若用了回退路径，至少打印一行 `using profile from <path>`（`--verbose` 之外也应有）。或对 `project_root()` 回退加警告。
+
+#### 🟡 F-5 — 只读命令的输出前缀都是 `prism-sync sync:`
+
+```
+$ prism-sync sync --output ./o --check ...
+prism-sync sync: remote resource version: ...
+```
+
+用户执行的是 `--check`，前缀却写着 `sync`。`Console(command=...)` 支持自定义前缀，只读命令未使用。
+
+#### 🟡 F-6 — `--resource-version` 无 `--game-version` 时只警告不中止
+
+```
+prism-sync sync: warning: no --game-version given; the root catalog CRC will be
+                derived from an empty game version, which usually fails.
+prism-sync sync: synchronizing into ./o
+prism-sync sync: synchronization failed: 404 Not Found: .../r/LE/LEFT35Y3VX...
+exit=5
+```
+
+警告自己都说"usually fails"，却仍然发起网络请求。用户白等一轮并得到一个 404 而非明确的"请补 `--game-version`"。
+
+**建议**：warning 改为 error，exit 2。
+
+#### 🟡 F-7 — `profile add` 写出的 JSON 是单行紧凑格式
+
+工具生成：
+```json
+{"default":"2.20.0","profiles":{"2.20.0":{"gameVersion":"2.20.0",...}}}
+```
+
+而仓库自带的示例是缩进格式（`version_profiles.json` 4 行缩进）。用户手工维护过的文件被工具改写后变得难以阅读和 diff。
+
+**根因**：`save_profiles` 调用 `write_json_atomic`，后者固定 `separators=(",", ":")`，不支持 `indent`。
+
+#### 🟡 F-8 — Windows 上 Ctrl-C 的退出码不是 130
+
+文档承诺 `130 | 用户中断`。实测 Windows Ctrl-Break：
+
+```
+退出码: 3221225786  (0xC000013A = STATUS_CONTROL_C_EXIT)
+```
+
+Python 的 `except KeyboardInterrupt` 来不及执行——操作系统直接终止进程。Linux/macOS 上是正常的 130。
+
+**这是平台限制**，但文档没有区分。**建议**：`usage.md` 的退出码表加脚注「Windows 上 Ctrl-C 可能返回 `0xC000013A`，属操作系统行为」。
+
+### 17.4 优先级与建议
+
+| ID | 级别 | 修复成本 | 建议顺序 |
+|---|---|---|---|
+| F-1 `--verify` 静默跳过 / 无 `--deep` | 🔴 P1 | 低（接一行 argparse） | 1 |
+| F-2 `--dry-run` 要求 `--all` | 🟠 P2 | 极低（一行） | 2 |
+| F-3 文档提到不存在的 `--deep` | 🟠 P2 | 低（随 F-1 一起解决） | 2 |
+| F-4 profile 静默回退 | 🟠 P2 | 低（加一行日志/警告） | 3 |
+| F-6 只警告不中止 | 🟡 P3 | 极低（warning→error） | 4 |
+| F-5 输出前缀 | 🟡 P3 | 低 | 5 |
+| F-7 JSON 格式 | 🟡 P3 | 低（`write_json_atomic` 加 `indent`） | 5 |
+| F-8 Windows 中断码 | 🟡 P3 | 无（文档） | 6 |
+
+### 17.5 判定
+
+| 维度 | 结论 |
+|---|---|
+| 核心功能正确性 | ✅ 同步/增量/续传/只读不写/退出码 均实测正确 |
+| 用户可用性 | ⚠️ 8 项缺陷，其中 F-1 会让用户误以为做了内容校验 |
+| 是否阻断发布 | 否，但 **F-1 与 F-3 应同批修**（文档与实现自相矛盾） |
+
+**本轮不修改代码**，仅记录。修复建议已给出最小改动方案。
