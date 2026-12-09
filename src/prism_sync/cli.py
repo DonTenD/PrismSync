@@ -430,7 +430,9 @@ def _announce_implicit_profile(console: Console, resolved: Path) -> None:
         is_local = False
     if is_local:
         return
-    console.status(f"using profile from {resolved}")
+    # ``notice`` rather than ``status``/``warning``: ``--quiet`` must not hide
+    # the fact that the run is configured by a file the caller never named.
+    console.notice(f"using profile from {resolved}")
 
 
 def select_profile(

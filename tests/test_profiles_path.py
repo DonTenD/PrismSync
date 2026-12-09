@@ -254,13 +254,19 @@ class TestImplicitProfileIsAnnounced:
     """A profile chosen by the fallback lookup must not be silent."""
 
     @staticmethod
-    def _run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, explicit: bool) -> str:
+    def _run(
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        *,
+        explicit: bool,
+        quiet: bool = False,
+    ) -> str:
         import io
 
         import prism_sync.cli as cli
 
         stream = io.StringIO()
-        console = cli.Console(stream=stream, quiet=False)
+        console = cli.Console(stream=stream, quiet=quiet)
         doc = tmp_path / "version_profiles.json"
         doc.write_text('{"gameVersion":"1.0","versionHash":"a"}', encoding="utf-8")
         if explicit:
@@ -283,6 +289,16 @@ class TestImplicitProfileIsAnnounced:
 
         assert "using profile from" in out
         assert "version_profiles.json" in out
+
+    def test_notice_survives_quiet(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """--quiet suppresses chatter, not a warning about where the config came
+        from."""
+        out = self._run(monkeypatch, tmp_path, explicit=False, quiet=True)
+
+        assert "using profile from" in out
+        assert "warning:" in out
 
     def test_explicit_path_is_silent(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -103,6 +103,18 @@ class Console:
         self._end_progress_line()
         print(f"{self._label} warning: {message}", file=self._stream)
 
+    def notice(self, message: str) -> None:
+        """Print a warning that ``--quiet`` must not hide.
+
+        Some warnings describe how the run was configured -- e.g. that a
+        profile the caller never named was chosen for them.  Suppressing those
+        under ``--quiet`` would leave the user with a mystery configuration, so
+        they behave like ``error`` (always shown) while still reading as a
+        warning in the prefix.
+        """
+        self._end_progress_line()
+        print(f"{self._label} warning: {message}", file=self._stream)
+
     def error(self, message: str) -> None:
         """Print an error; errors are never suppressed."""
         self._end_progress_line()
