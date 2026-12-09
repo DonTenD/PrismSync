@@ -1940,7 +1940,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if insecure := _insecure_base_url_warning(connection):
             console.warning(insecure)
 
-        read_only = args.check or args.list_types
+        # Every command below downloads nothing, so requiring `--all` (which
+        # means "yes, fetch the whole catalog") would only confuse: a user who
+        # wants to see the size of a full sync is told to confirm one.
+        read_only = args.check or args.list_types or args.dry_run
         if not selection.active and not args.all and not read_only:
             console.error(
                 "no filter given: this would synchronize the entire catalog, "

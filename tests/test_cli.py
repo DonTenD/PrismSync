@@ -1926,3 +1926,41 @@ class TestSyncErrorClassification:
 
         assert out.startswith("5|")
         assert "synchronization failed" in out
+
+
+class TestDryRunNeedsNoAll:
+    """``--dry-run`` downloads nothing, so it must not demand ``--all``.
+
+    Requiring it read as "confirm a full download" for a command whose whole
+    point is to show what a full download would cost.
+    """
+
+    def test_dry_run_without_all_gets_past_the_guard(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """It must reach ``run_dry_run``, not stop at "no filter given".
+
+        A stub catalog cannot be served here, so the run fails later; what
+        matters is that the ``--all`` guard is no longer what stops it.
+        """
+        profile_path = _write(tmp_path, "p.json", PROFILE_OK)
+        _patch_sync(monkeypatch, _outcome(downloaded=0))
+
+        main(["sync", "--output", "out", "--profile", str(profile_path), "--dry-run"])
+
+        err = capsys.readouterr().err
+        assert "no filter given" not in err
+
+    def test_sync_without_all_is_still_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The guard itself must not have been loosened."""
+        profile_path = _write(tmp_path, "p.json", PROFILE_OK)
+        _patch_sync(monkeypatch, _outcome(downloaded=1))
+
+        code = main(["sync", "--output", "out", "--profile", str(profile_path)])
+
+        assert code == EXIT_USAGE
