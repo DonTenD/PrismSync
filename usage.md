@@ -617,6 +617,7 @@ prism-sync sync --output ./assets --profile ./version_profiles.json \
 | `--jobs N` | 并发下载数，取值 1–16，默认 8 |
 | `--force` | 即使本地文件可用也重新下载 |
 | `--verify` | 对无法从 Catalog 推导大小的资源重新下载并校验 |
+| `--deep` | 对已有文件追加 SHA-256 比对，可发现「大小不变但内容被改」的损坏 |
 | `--quiet` | 关闭进度与例行输出（错误仍会显示） |
 | `--verbose` | 输出每个阶段的细节 |
 
