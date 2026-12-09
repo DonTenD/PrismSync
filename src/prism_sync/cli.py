@@ -410,9 +410,34 @@ def _has_explicit_default(document: object) -> bool:
     return isinstance(document.get("default"), str)
 
 
+def _announce_implicit_profile(console: Console, resolved: Path) -> None:
+    """Say where an implicitly chosen profile document came from.
+
+    ``resolve_profiles_path`` falls back past the current directory to the
+    project root and then the user config directory.  When that happens the run
+    is configured by a file the user never mentioned, which is exactly the kind
+    of thing that turns into "why is it using that version hash?".
+
+    The current directory is the obvious default, so it stays silent.
+
+    Args:
+        console: Sink for the notice.
+        resolved: Path the lookup settled on.
+    """
+    try:
+        is_local = resolved.parent.resolve() == Path.cwd().resolve()
+    except OSError:  # pragma: no cover - both paths exist in practice
+        is_local = False
+    if is_local:
+        return
+    console.status(f"using profile from {resolved}")
+
+
 def select_profile(
     path: str | Path | None,
     name: str | None,
+    *,
+    console: Console | None = None,
 ) -> VersionProfile:
     """Resolve the profile the caller asked for.
 
@@ -423,6 +448,10 @@ def select_profile(
         path: Profile document path, or ``None`` to use the default lookup.
         name: Explicit profile name, or ``None`` to fall back to the
             document's own default.
+        console: When given, reports a profile that came from the fallback
+            lookup rather than the current directory.  Implicit selection of a
+            file the caller did not name is surprising enough to be worth one
+            line of output.
 
     Returns:
         The selected profile.
@@ -433,6 +462,8 @@ def select_profile(
             requested name does not exist.
     """
     resolved = resolve_profiles_path(path)
+    if console is not None and path is None:
+        _announce_implicit_profile(console, Path(resolved))
 
     try:
         raw = json.loads(Path(resolved).read_text(encoding="utf-8"))
@@ -627,7 +658,7 @@ def _profile_for_explicit_version(
 
     if explicit_profile:
         try:
-            loaded = select_profile(args.profile, args.profile_name)
+            loaded = select_profile(args.profile, args.profile_name, console=console)
         except ProfileSelectionError as exc:
             console.error(str(exc))
             return None
@@ -1958,7 +1989,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return EXIT_PROFILE
         else:
             try:
-                profile = select_profile(args.profile, args.profile_name)
+                profile = select_profile(
+                    args.profile, args.profile_name, console=console
+                )
             except ProfileSelectionError as exc:
                 console.error(str(exc))
                 return EXIT_PROFILE

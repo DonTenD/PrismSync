@@ -248,3 +248,45 @@ class TestFetchProfileBytes:
 
         assert fetch_profile_bytes("https://example.test/p.json") == b"{}"
         assert len(seen) == 2
+
+
+class TestImplicitProfileIsAnnounced:
+    """A profile chosen by the fallback lookup must not be silent."""
+
+    @staticmethod
+    def _run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, explicit: bool) -> str:
+        import io
+
+        import prism_sync.cli as cli
+
+        stream = io.StringIO()
+        console = cli.Console(stream=stream, quiet=False)
+        doc = tmp_path / "version_profiles.json"
+        doc.write_text('{"gameVersion":"1.0","versionHash":"a"}', encoding="utf-8")
+        if explicit:
+            cli.select_profile(doc, None, console=console)
+        else:
+            elsewhere = tmp_path / "elsewhere"
+            elsewhere.mkdir(exist_ok=True)
+            monkeypatch.chdir(elsewhere)
+            monkeypatch.setattr("prism_sync.version.project_root", lambda: tmp_path)
+            monkeypatch.setattr(
+                "prism_sync.version.user_config_dir", lambda: tmp_path / "cfg"
+            )
+            cli.select_profile(None, None, console=console)
+        return stream.getvalue()
+
+    def test_fallback_path_is_reported(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        out = self._run(monkeypatch, tmp_path, explicit=False)
+
+        assert "using profile from" in out
+        assert "version_profiles.json" in out
+
+    def test_explicit_path_is_silent(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        out = self._run(monkeypatch, tmp_path, explicit=True)
+
+        assert "using profile from" not in out
