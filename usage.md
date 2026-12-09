@@ -800,6 +800,11 @@ prism-sync sync --list-types --output ./assets \
 > 返回的是 NTSTATUS `0xC000013A`（`STATUS_CONTROL_C_EXIT`，十进制
 > 3221225786），程序自身的退出码来不及生效。这是 Windows 控制台行为，
 > 不是本工具的缺陷；部分下载仍会保留，可续传。
+>
+> **验证状态**：以上结论来自两项实测——向 `run_sync` 注入
+> `KeyboardInterrupt`（得 130），以及发送 `CTRL_BREAK_EVENT`（得
+> `0xC000013A`）。**在真实交互终端里按 Ctrl-C 的退出码尚未人工验证**；
+> 非交互 shell 无法可靠投递 `CTRL_C_EVENT`，需要人在终端中复核一次。
 
 ## 真实环境验证情况
 

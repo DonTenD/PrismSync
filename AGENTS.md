@@ -61,7 +61,36 @@ uv run pytest -q
   （例如 `test_plan.py::TestClassificationCost` 断言 `--force` 不触发 `stat`）。
 - 测试函数简短，命名描述行为；不必给测试写 docstring（已 per-file ignore）。
 
-## 5. 提交与分支
+## 5. 最后一层接线（新增功能必查）
+
+库层实现、测试覆盖、文档描述三者齐备，**不代表用户能用上它**。
+功能审查（`REVIEW_REPORT.md` 第 17 节 F-1）就是这类问题的实例：
+`AssetDownloader(deep=...)` 实现完整、有测试、`usage.md` 已写明 `--deep`，
+但 `build_parser` 从未注册这个参数，于是命令行用户永远无法检测同尺寸篡改。
+
+**每新增或修改一个面向用户的能力，提交前确认这条链完整走通：**
+
+```
+build_parser  ──►  子命令函数(签名)  ──►  库入口  ──►  实际实现
+ (argparse)        run_sync / run_dry_run   sync_if_needed   AssetDownloader
+```
+
+检查清单：
+
+- [ ] 参数在 `build_parser()` 中注册，且 `--help` 可见
+- [ ] 子命令函数签名接收它，并在传给库入口时**显式转发**
+- [ ] 若该能力同时影响只读命令（`--dry-run` 等），那条路径也转发
+- [ ] `usage.md` 的参数表**和**正文都提到（只出现在正文不算）
+- [ ] 有一个测试断言参数**到达库入口**（如 `test_cli.py::TestOptionForwarding`
+      记录 `kwargs`），而不只是测试库函数本身
+
+**反例**：只写 `AssetDownloader` 的单元测试，无法发现 CLI 没接线。
+
+**同类风险排查**：`__all__` 中"零调用方"的导出不一定是缺陷（库 API 本就
+可以比 CLI 宽），但**"有实现、有测试、有文档、却没有入口"**一定是。
+第 18.7 节记录了一次全量抽查方法，可复用。
+
+## 6. 提交与分支
 
 - 提交信息遵循 Conventional Commits：
   `feat(scope): ...`、`fix(scope): ...`、`docs: ...`、`test: ...`、`chore: ...`。
@@ -71,14 +100,14 @@ uv run pytest -q
 - 新增测试目录、`py.typed` 等文件必须 **`git add` 后再提交**，
   否则 CI 不会运行它们。
 
-## 6. 文档
+## 7. 文档
 
 - 行为变化 → 更新 `CHANGELOG.md`（Keep a Changelog 格式）。
 - 用法变化 → 更新 `usage.md`；退出码表必须与 `prism_sync/_console.py` 一致。
 - 过程性审计/复核文档放入 `docs/audits/`，不要堆在仓库根目录。
 - 引用其他文件前先确认文件存在（CI 不检查死链，只能靠人）。
 
-## 7. 安全底线
+## 8. 安全底线
 
 - 不引入设备工具链（Frida、adb）作为库依赖；外部提取器只能通过
   `hosttools.extract_android_version_hash()` 调用，且必须通过其 8 条判据。

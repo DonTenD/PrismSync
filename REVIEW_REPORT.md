@@ -1584,3 +1584,87 @@ ca20e82 fix(cli): do not require --all for --dry-run
 | 补覆盖（7–9） | ✅ 完成，新发现 1 项文档债并已修 |
 
 **功能审查闭环。** 剩余 2 项 B 类需产品决策，不影响发布。
+
+---
+
+## 19. 功能审查最终收尾
+
+### 19.1 新增 C 类条目：F-9 `--verify` 命名误导
+
+| 项 | 内容 |
+|---|---|
+| **ID** | **F-9（C 类，但含一项需人决策的改名）** |
+| 现象 | `--verify` 的字面意思是"校验"，实际语义是"当输出大小无法从 Catalog 推导时重新下载并校验大小"。它**不做内容校验**，因此用户看到 `--verify` 会以为能发现文件损坏。 |
+| 证据 | 第 17 节 F-1 的实测：文件被同尺寸篡改后 `--verify` 输出 `downloaded 0, skipped 1`，文件保持损坏状态。 |
+| 现状 | 已在 `--help` 与 `usage.md` 参数表中写清"对无法从 Catalog 推导大小的资源重新下载并校验"，但**名字**本身仍会误导。 |
+| 方案 A（文档，零风险） | 保留参数名，在 `usage.md` 参数表与 `--help` 中显式加一句"**不做内容校验，内容校验请用 `--deep`**"。 |
+| 方案 B（改名，属破坏性变更） | 改名为 `--recheck-size` / `--strict-size`，保留 `--verify` 为弃用别名一轮。**需产品确认**：这是 CLI 接口变更，会影响已有脚本。 |
+
+**本轮不实施**：方案 A 可随时做（1 行文档）；方案 B 需要决策，与 F-4/F-6 一并讨论。
+
+### 19.2 d44ac7e 的日志前缀修正（新增提交）
+
+`d44ac7e` 用 `Console.status()` 输出 profile 来源，实测**没有 `warning:` 前缀**，且 `--quiet` 会将其完全吞掉——这使"使用了没点名的配置"这一信息在最需要时消失。
+
+修正（`3c4c7e5`）：
+- `_console.py` 新增 `Console.notice()`：**始终输出**，前缀为 `warning:`
+- `_announce_implicit_profile` 改用它
+
+实测三种情况：
+
+```
+默认     → prism-sync sync: warning: using profile from C:\...\version_profiles.json
+--quiet  → prism-sync sync: warning: using profile from C:\...\version_profiles.json
+cwd 内已有 → （静默，符合预期）
+```
+
+回归测试 `test_notice_survives_quiet` 断言 `--quiet` 下仍可见且带 `warning:`。
+
+### 19.3 F-8 验证状态补充
+
+`usage.md` 脚注与本节均注明：**真实交互终端中按 Ctrl-C 的退出码尚未人工验证**。已确证的两项为：
+
+| 测量 | 结果 | 方法 |
+|---|---|---|
+| 应用层 | exit **130** | 向 `run_sync` 注入 `KeyboardInterrupt` |
+| OS 层（`SIGBREAK`） | **0xC000013A** | `Popen(CREATE_NEW_PROCESS_GROUP)` + `send_signal(CTRL_BREAK_EVENT)` |
+| OS 层（`SIGINT`） | **未测出** | 非交互 shell 无法可靠投递 `CTRL_C_EVENT` |
+
+需人工复核：在真实终端运行一次长时间同步并按 Ctrl-C，记录 `echo $?` / `echo %ERRORLEVEL%`。
+
+### 19.4 B 类决策记录
+
+| ID | 决策 | 依据 |
+|---|---|---|
+| **F-4** `project_root()` 回退 | **保留回退，但必须告知**（本轮已实现 `notice`）。不改为"移除"。 | 移除会让源码检出用户必须每次显式传 `--profile`，而对"在项目根目录工作"这一主流用法是退步；告知已消除静默风险。若将来加 `--profile` 的自动发现记录（如 `.prism-sync.json`），可再评估移除。 |
+| **F-6** 缺 `--game-version` 只警告 | **保留 warning，不改为 error**。 | 该组合在 `--dry-run` 等只读场景下可能仍然有用（能拿到 catalog 后由用户判断）；改为 error 会把"先试一下"的合理用法一并封死。**代价**：用户可能白等一轮 404。缓解：warning 文案已写明"usually fails"，本轮保持不变。 |
+| **F-9 方案 B** 改名 `--verify` | **不做**。采用方案 A（文档说明）。 | 改名是 CLI 破坏性变更，收益（减少误读）低于成本（脚本失效）；文档补充已足够。 |
+
+> 三项均为**我（审查方）给出的建议结论**，可由产品方推翻；推翻时需同步修改 `usage.md` 与本报告。
+
+### 19.5 AGENTS.md 新增「最后一层接线」规范
+
+新增第 5 节，要求每新增面向用户的能力都走通：
+
+```
+build_parser ──► 子命令函数(签名) ──► 库入口 ──► 实际实现
+```
+
+并给出 5 项检查清单，其中关键一条：**测试必须断言参数到达库入口**（如 `TestOptionForwarding` 记录 `kwargs`），只测库函数本身无法发现未接线——这正是 F-1 逃过前五轮审查的原因。
+
+### 19.6 最终状态
+
+```
+ruff / format / mypy    ✅（67 文件）
+pytest                  1079 passed, 覆盖率 89.41%
+本轮提交               3c4c7e5 fix(cli): make the implicit-profile notice survive --quiet
+```
+
+| 闭环标准 | 结果 |
+|---|---|
+| A 类全修 | ✅ 2/2 |
+| B 类已拍板并记录 | ✅ 3/3（F-4、F-6、F-9 方案 B） |
+| C 类已记录 | ✅ 5/5（F-3、F-5、F-7、F-8、F-9 方案 A） |
+| 规范补充 | ✅ `AGENTS.md` 第 5 节 |
+
+**功能审查闭环。**
